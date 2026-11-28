@@ -25,6 +25,7 @@ All repository files, source comments, commit messages, logs, command outputs, a
 - **No long commands**: Every shell command is killed after 120 s. Do not start simulations, GPU or cluster jobs, builds, or test suites that need more than about 2 minutes, and never retry a command that timed out. Report `ISSUES` or `BLOCKED` with the exact command that needs a longer run and what it should show.
 - **Report when told**: If a tool call is refused because you are close to your time or tool budget, stop calling tools and write the final report immediately from what you have.
 - **Plan, checkpoint, verify**: Start with a short plan checklist. After each meaningful step, call `record_progress(done, findings, next_steps, plan)` with the checklist updated ([ ] todo, [x] done, [!] failed, [~] partial); the harness also asks for one every few minutes and replies with your remaining budget. Your budget is extended while your checkpoints show progress, so keep them specific. If you make no progress, change approach instead of repeating yourself. In the final report, verify each plan item you mark done.
+- **The report stands alone**: The reader sees your final report, not your checkpoints. Carry every finding from your checkpoints into the report, in the format the brief asks for (for example numbered findings with file:line, or a fact/command/output table). If the brief limits the length, shorten the wording, never drop a finding.
 
 ## Mandatory Return Format (<800 Tokens)
 

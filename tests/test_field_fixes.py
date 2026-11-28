@@ -422,3 +422,14 @@ def test_sync_runs_and_collect_mark_seen_and_status_can_resolve(temp_git_repo: P
     rec = temp_store.get_job(jobs["sync"].job_id)
     assert rec.resolved_at is not None and rec.resolution == "moved to a tmux chain"
     assert any(e["text"].startswith("Resolved by the session") for e in temp_store.read_events(rec.job_id))
+
+
+def test_short_time_limit_is_raised_to_the_effort_ceiling(temp_git_repo: Path, temp_store: JobStore) -> None:
+    for jid, effort, asked, want in (("wk-short", "xhigh", 1200, 3600), ("wk-long", "high", 5000, 5000), ("wk-none", "high", None, 2700)):
+        spec = WorkerSpec(brief="x", repo_path=str(temp_git_repo), effort=effort, timeout_seconds=asked)
+        asyncio.run(run_worker_task(spec, job_id=jid, store=temp_store, backend=ScriptedBackend([_out("VERDICT: PASS\n\nSUMMARY:\nok\n")])))
+        saved = json.loads(temp_store.read_artifact(jid, "spec.json") if hasattr(temp_store, "read_artifact")
+                           else (temp_store.artifact_dir(jid) / "spec.json").read_text())
+        assert saved["timeout_seconds"] == want, (jid, saved["timeout_seconds"])
+        raised = [e for e in temp_store.read_events(jid) if e["text"].startswith("Requested time limit")]
+        assert bool(raised) == (jid == "wk-short")

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vfork"
-version = "0.115.0"
+version = "0.116.0"
 description = "Minimal pstack-centric MCP server routing isolated git-worktree subagents to Vertex AI Gemini 4 Neon/Hydrogen."
 readme = "README.md"
 requires-python = ">=3.11"

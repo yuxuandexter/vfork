@@ -929,8 +929,12 @@ async def run_worker_task(
         return _refused_continuation(spec, jid, store, continuation, t0)
     if continuation is not None:
         spec = continuation.spec
-    if spec.timeout_seconds is None:
-        spec = spec.model_copy(update={"timeout_seconds": time_ceiling(spec)})
+    # USER rule (11-28): limits must not cut work short. A requested time limit below the effort ceiling is raised to it;
+    # a longer one is kept. Measured on 11-28: half the workers given 20-30 min were cut off and had to be continued.
+    requested = spec.timeout_seconds
+    floor = EFFORT_CEILING_S.get(spec.effort, 2700.0)
+    if requested is None or requested < floor:
+        spec = spec.model_copy(update={"timeout_seconds": floor})
     if store is not None:
         # Written up front so monitors can show what a running worker is doing and with which budget.
         store.write_artifact(jid, "brief.txt", spec.brief)
@@ -942,6 +946,9 @@ async def run_worker_task(
             except KeyError:
                 pass
             store.append_event(jid, f"Continues {spec.continue_from} (attempt {continuation.attempt})")
+        if requested is not None and requested < floor:
+            store.append_event(jid, f"Requested time limit {requested / 60:.0f} min raised to the {spec.effort} ceiling "
+                                    f"({floor / 60:.0f} min): limits must not cut work short")
         store.append_event(jid, f"Size {spec.size or 'M'}: soft budget {SIZE_BUDGET[spec.size or 'M']} tool calls; "
                                 f"time ceiling {spec.timeout_seconds / 60:.0f} min; effort {spec.effort}")
     active_backend = backend or AntigravityWorkerBackend()

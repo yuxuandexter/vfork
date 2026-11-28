@@ -185,8 +185,8 @@ def create_server(
 
         size: S / M / L sets the worker's soft tool-call budget (40 / 80 / 150; default M). It is extended (up to twice,
         by half each time) while the worker's checkpoint shows progress, and never lowers reasoning effort. Size the
-        task, not the effort: hard work keeps xhigh. timeout_seconds=None uses a generous effort ceiling (high 45 min,
-        xhigh 60 min); stuck runs are stopped earlier by the progress checks, not by the clock."""
+        task, not the effort: hard work keeps xhigh. timeout_seconds is a backstop: None or any smaller value uses the effort
+        ceiling (high 45 min, xhigh 60 min); only a longer value changes it. Stuck runs are stopped by progress checks."""
         spec = WorkerSpec(
             brief=brief,
             repo_path=repo_path,
