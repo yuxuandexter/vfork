@@ -163,20 +163,40 @@ def test_board_cross_process_cancel_and_stop_all(temp_git_repo: Path, temp_store
         last_event="Reading file...",
     )
 
-    assert client.get("/api/state").json()["counts"]["running"] == 2
+    temp_store.create_job(
+        "wk-queued-3",
+        "worker",
+        str(temp_git_repo),
+        status="queued",
+        label="Queued task",
+        model="gemini-4-neon",
+        effort="high",
+        mode="readonly",
+        phase="running",
+        last_event="Waiting for a free slot",
+    )
 
-    # Cancel single task -> sets cancel_requested=True and moves card to attention.
+    assert client.get("/api/state").json()["counts"]["running"] == 3
+
     res1 = client.post("/api/task/wk-running-1/cancel")
     assert res1.status_code == 200
     assert temp_store.is_cancel_requested("wk-running-1") is True
-    assert client.get("/api/state").json()["counts"]["running"] == 1
+    assert client.get("/api/state").json()["counts"]["running"] == 2
     assert client.get("/api/state").json()["counts"]["attention"] == 1
 
-    # Stop all remaining running tasks.
     res2 = client.post("/api/stop-all")
     assert res2.status_code == 200
     assert temp_store.is_cancel_requested("wk-running-2") is True
+    assert temp_store.is_cancel_requested("wk-queued-3") is True
     assert client.get("/api/state").json()["counts"]["running"] == 0
+
+    temp_store.update_job("wk-running-1", status="failed", phase="attention", error="boom")
+    assert client.get("/api/state").json()["counts"]["attention"] == 3
+    temp_store.resolve("wk-running-1", "re-dispatched as wk-retry")
+    snap = client.get("/api/state").json()
+    resolved_card = next(t for t in snap["tasks"] if t["id"] == "wk-running-1")
+    assert resolved_card["col"] == "landed"
+    assert resolved_card["status_line"] == "Resolved · re-dispatched as wk-retry"
 
 
 def test_session_tabs_tag_jobs_by_owner_session_and_fall_back_to_repo(

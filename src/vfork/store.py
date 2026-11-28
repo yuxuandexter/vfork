@@ -341,12 +341,12 @@ class JobStore:
         with self._lock, self._connect() as conn:
             if repo_path:
                 rows = conn.execute(
-                    "SELECT job_id FROM jobs WHERE status = 'running' AND repo_path = ?",
+                    "SELECT job_id FROM jobs WHERE status IN ('queued', 'running') AND repo_path = ?",
                     (repo_path,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT job_id FROM jobs WHERE status = 'running'",
+                    "SELECT job_id FROM jobs WHERE status IN ('queued', 'running')",
                 ).fetchall()
             ids = [r["job_id"] for r in rows]
             if ids:

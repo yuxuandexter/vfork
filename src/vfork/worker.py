@@ -1016,17 +1016,21 @@ async def run_worker_task(
             if store is not None:
                 store.append_event(jid, f"Worker timed out after {spec.timeout_seconds}s", kind="error")
         checkpoint_text = _read_checkpoint(store, jid)
-        stopped_early = stop_reason.startswith("MAX_") or stop_reason == "TIMEOUT"
+        stop_upper = (stop_reason or "").upper()
+        stopped_early = stop_upper.startswith("MAX_") or stop_upper == "TIMEOUT"
         if stopped_early and not _has_report(raw_text):
             if store is not None:
                 store.append_event(jid, f"Stopped early ({stop_reason}); writing the report from the checkpoint and work log", kind="warning")
-            rescue = await _salvage_report(active_backend, run_kwargs, spec, transcript, stop_reason, checkpoint_text)
+            salvage_log = transcript
+            if not salvage_log.strip() and store is not None:
+                salvage_log = "\n".join(e.get("text", "") for e in store.read_events(jid, limit=60) if e.get("text"))
+            rescue = await _salvage_report(active_backend, run_kwargs, spec, salvage_log, stop_reason, checkpoint_text)
             if rescue is not None:
                 raw_text, salvaged = rescue.text, True
                 usage = _add_usage(usage, rescue.usage)
         if not raw_text.strip() and stopped_early:
             error = (
-                f"Worker timed out after {spec.timeout_seconds}s" if stop_reason == "TIMEOUT"
+                f"Worker timed out after {spec.timeout_seconds}s" if stop_upper == "TIMEOUT"
                 else f"Budget exhausted ({stop_reason}); raise max_total_tokens/max_model_calls/max_tool_calls"
             )
             verdict = "BLOCKED"
@@ -1166,7 +1170,7 @@ async def run_worker_task(
         error=error,
         salvaged=salvaged,
         readonly_changes=readonly_changes,
-        resumable=(stop_reason.startswith("MAX_") or stop_reason == "TIMEOUT" or _was_wrapped_up(store, jid))
+        resumable=((stop_reason or "").upper().startswith("MAX_") or (stop_reason or "").upper() == "TIMEOUT" or _was_wrapped_up(store, jid))
         and not _events_starting(store, jid, ("Stuck:",)),
         stuck=_events_starting(store, jid, ("Stuck:",)) > 0,
         extensions=_events_starting(store, jid, ("Budget extended",)),
