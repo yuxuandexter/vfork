@@ -79,3 +79,38 @@ class JobRecord(BaseModel):
     result_json: str | None = None
     worktree_branches: list[str] = Field(default_factory=list)
     error: str | None = None
+    parent_id: str | None = None
+    label: str = ""
+    model: str = ""
+    effort: str = ""
+    mode: str = ""
+    branch: str | None = None
+    phase: str = ""
+    last_event: str = ""
+    cancel_requested: bool = False
+    tokens_total: int = 0
+    cache_hit_ratio: float = 0.0
+    cost_usd: float = 0.0
+
+
+class DecisionRecord(BaseModel):
+    id: int
+    ts: float
+    job_id: str
+    repo_path: str
+    task: str
+    why: str
+    outcome: str
+    kind: Literal["success", "warning", "error", "info"] = "info"
+
+
+def estimate_cost_usd(model: str, usage: UsageSummary) -> float:
+    """Estimate 1P Vertex AI Gemini 4 global pricing (95% implicit cache read discount)."""
+    is_hydrogen = "hydrogen" in (model or "").lower()
+    in_rate = 1.50 if is_hydrogen else 3.00
+    cache_rate = 0.075 if is_hydrogen else 0.15
+    out_rate = 7.50 if is_hydrogen else 15.00
+    uncached = max(0, usage.prompt_tokens - usage.cached_tokens)
+    out_tokens = usage.output_tokens + usage.thought_tokens
+    usd = (uncached * in_rate + usage.cached_tokens * cache_rate + out_tokens * out_rate) / 1_000_000
+    return round(usd, 4)

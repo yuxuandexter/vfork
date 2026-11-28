@@ -1,16 +1,23 @@
-# vfork (v0.109)
+# vfork (v0.110)
 
-`pstack` skills + a 5-tool MCP server routing subagents to isolated git worktrees on GCP Vertex AI (`gemini-4-neon` / `gemini-4-hydrogen`, native `google-antigravity` harness, 1P GCP credits only).
+`pstack` skills + a 5-tool MCP server + minimal human task-card board (`vfork-board`) routing subagents to isolated git worktrees on GCP Vertex AI (`gemini-4-neon` / `gemini-4-hydrogen`, native `google-antigravity` harness, 1P GCP credits only).
 
 ## Install
 
 ```bash
+git clone https://github.com/yuxuandexter/vfork.git && cd vfork
 gcloud auth application-default login && gcloud auth application-default set-quota-project hao-ai-lab-trc
-python3 -m venv .venv && .venv/bin/pip install -e .
+python3 -m venv .venv && .venv/bin/pip install .
 ./scripts/install.sh --project hao-ai-lab-trc --location global --client both --skills
 ```
 
 Restart Antigravity App or Claude Code. Verify wiring anytime with `./scripts/install.sh --status`.
+
+Launch the minimalist human monitoring board anytime (aggregates all clients/repos via `~/.cache/vfork/jobs.db`):
+
+```bash
+.venv/bin/vfork-board --open   # http://127.0.0.1:4109
+```
 
 ## Handover to an Executing Agent (Copy-Paste)
 

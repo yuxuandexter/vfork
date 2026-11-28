@@ -25,7 +25,7 @@ from google.antigravity import (
     UsageMetadata,
     VertexEndpoint,
 )
-from google.antigravity.hooks import policy, pre_tool_call_decide
+from google.antigravity.hooks import on_compaction, policy, pre_tool_call_decide
 from google.antigravity.types import (
     BudgetConfig,
     HookResult,
@@ -37,7 +37,7 @@ from google.antigravity.types import (
 )
 from pydantic import BaseModel, Field
 
-from vfork.models import EffortLevel, UsageSummary, Verdict, WorkerReport, WorkerSpec
+from vfork.models import EffortLevel, UsageSummary, Verdict, WorkerReport, WorkerSpec, estimate_cost_usd
 from vfork.store import JobStore
 from vfork.worktree import (
     commit_all,
@@ -170,6 +170,65 @@ def build_readonly_guard_hook(workspace_dir: str, readonly_paths: Sequence[str])
     return guard_readonly_paths
 
 
+def _describe_tool_call(tool_call: ToolCall, workspace_dir: str) -> str:
+    name = (
+        tool_call.name.value
+        if isinstance(tool_call.name, BuiltinTools)
+        else str(tool_call.name)
+    )
+    args = tool_call.args or {}
+    root = Path(workspace_dir).resolve()
+
+    def _short_path(raw: str) -> str:
+        try:
+            p = Path(raw).resolve()
+            if p.is_relative_to(root):
+                return p.relative_to(root).as_posix()
+        except Exception:  # noqa: BLE001
+            pass
+        return Path(raw).name or raw
+
+    if name == "run_command":
+        cmd = str(args.get("command") or args.get("CommandLine") or args.get("cmd") or "").strip()
+        short_cmd = cmd.splitlines()[0][:64] if cmd else "shell command"
+        return f"Running {short_cmd}"
+    if name in _WRITE_TOOLS:
+        target = tool_call.canonical_path or next(
+            (str(v) for k, v in args.items() if k.lower() in _PATH_ARG_KEYS and isinstance(v, str) and v.strip()),
+            "",
+        )
+        return f"Editing {_short_path(target)}" if target else f"Running {name}"
+    if name in {"view_file", "read_file"}:
+        target = tool_call.canonical_path or next(
+            (str(v) for k, v in args.items() if k.lower() in _PATH_ARG_KEYS and isinstance(v, str) and v.strip()),
+            "",
+        )
+        return f"Reading {_short_path(target)}" if target else "Reading file"
+    if name in {"search_directory", "find_file", "list_directory"}:
+        q = str(args.get("query") or args.get("pattern") or args.get("path") or "").strip()[:48]
+        return f"Searching {q}" if q else "Searching workspace"
+    return f"Tool {name}"
+
+
+def build_telemetry_hooks(store: JobStore, job_id: str, workspace_dir: str) -> list[Any]:
+    @pre_tool_call_decide
+    def log_tool_start(tool_call: ToolCall) -> HookResult:
+        try:
+            store.append_event(job_id, _describe_tool_call(tool_call, workspace_dir))
+        except Exception:  # noqa: BLE001
+            pass
+        return HookResult(allow=True)
+
+    @on_compaction
+    def log_compaction(_data: Any = None) -> None:
+        try:
+            store.append_event(job_id, "Compacted conversation context", kind="info")
+        except Exception:  # noqa: BLE001
+            pass
+
+    return [log_tool_start, log_compaction]
+
+
 class AntigravityWorkerBackend:
     """Default worker backend powered by google.antigravity LocalAgentConfig + VertexEndpoint."""
 
@@ -182,6 +241,8 @@ class AntigravityWorkerBackend:
         readonly_paths: Sequence[str],
         project: str | None,
         location: str,
+        store: JobStore | None = None,
+        job_id: str | None = None,
     ) -> LocalAgentConfig:
         resolved_project = (
             project
@@ -228,11 +289,12 @@ class AntigravityWorkerBackend:
                 jitter_range=0.25,
             )
         )
-        hooks = (
-            [build_readonly_guard_hook(workspace_dir, readonly_paths)]
-            if spec.mode == "worktree" and readonly_paths
-            else []
-        )
+        hooks: list[Any] = []
+        if spec.mode == "worktree" and readonly_paths:
+            hooks.append(build_readonly_guard_hook(workspace_dir, readonly_paths))
+        if store is not None and job_id:
+            hooks.extend(build_telemetry_hooks(store, job_id, workspace_dir))
+
         env: dict[str, str] = {
             "GOOGLE_GENAI_USE_VERTEXAI": "true",
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -267,6 +329,8 @@ class AntigravityWorkerBackend:
         readonly_paths: Sequence[str],
         project: str | None,
         location: str,
+        store: JobStore | None = None,
+        job_id: str | None = None,
     ) -> BackendOutput:
         config = self.build_config(
             spec=spec,
@@ -275,15 +339,35 @@ class AntigravityWorkerBackend:
             readonly_paths=readonly_paths,
             project=project,
             location=location,
+            store=store,
+            job_id=job_id,
         )
 
         async with Agent(config) as agent:
             response = await agent.chat(user_prompt)
+            resolve_task = asyncio.create_task(response.resolve())
+            cancel_watcher: asyncio.Task[None] | None = None
+            if store is not None and job_id:
+                async def _watch_cancel() -> None:
+                    while not resolve_task.done():
+                        if store.is_cancel_requested(job_id):
+                            await response.cancel()
+                            resolve_task.cancel()
+                            return
+                        await asyncio.sleep(0.5)
+
+                cancel_watcher = asyncio.create_task(_watch_cancel())
             try:
-                chunks = await asyncio.wait_for(response.resolve(), timeout=spec.timeout_seconds)
+                chunks = await asyncio.wait_for(resolve_task, timeout=spec.timeout_seconds)
             except asyncio.TimeoutError:
                 await response.cancel()
                 raise
+            except asyncio.CancelledError:
+                await response.cancel()
+                raise
+            finally:
+                if cancel_watcher is not None and not cancel_watcher.done():
+                    cancel_watcher.cancel()
             text = await response.text()
             usage = _extract_usage(response.usage_metadata)
             stop_reason = (
@@ -421,8 +505,16 @@ async def run_worker_task(
         base_commit = wt.base_commit
         workspace_dir = wt.path
         baseline_hashes = snapshot_readonly_hashes(workspace_dir, spec.readonly_paths)
+        if store is not None:
+            try:
+                store.update_job(jid, branch=wt_branch)
+            except KeyError:
+                pass
+            store.append_event(jid, f"Created isolated worktree {wt_branch}")
     else:
         workspace_dir = str(Path(spec.repo_path).resolve())
+        if store is not None:
+            store.append_event(jid, "Started readonly inspection")
 
     user_prompt = _build_user_prompt(spec, workspace_dir, artifact_dir)
 
@@ -436,16 +528,21 @@ async def run_worker_task(
     transcript = ""
     stop_reason = ""
 
+    run_kwargs: dict[str, Any] = {
+        "spec": spec,
+        "workspace_dir": workspace_dir,
+        "system_prompt": system_prompt,
+        "user_prompt": user_prompt,
+        "readonly_paths": spec.readonly_paths,
+        "project": project,
+        "location": location,
+    }
+    if isinstance(active_backend, AntigravityWorkerBackend):
+        run_kwargs["store"] = store
+        run_kwargs["job_id"] = jid
+
     try:
-        out = await active_backend.run(
-            spec=spec,
-            workspace_dir=workspace_dir,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            readonly_paths=spec.readonly_paths,
-            project=project,
-            location=location,
-        )
+        out = await active_backend.run(**run_kwargs)
         raw_text = out.text
         transcript = out.transcript
         stop_reason = out.stop_reason
@@ -455,10 +552,18 @@ async def run_worker_task(
         error = f"Worker timed out after {spec.timeout_seconds}s"
         verdict = "BLOCKED"
         summary = error
+        if store is not None:
+            store.append_event(jid, error, kind="error")
+    except asyncio.CancelledError:
+        if store is not None:
+            store.append_event(jid, "Stopped manually", kind="warning")
+        raise
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"
         verdict = "BLOCKED"
         summary = error
+        if store is not None:
+            store.append_event(jid, error, kind="error")
 
     oracle_tampered: list[str] = []
     diff_stat = ""
@@ -472,6 +577,16 @@ async def run_worker_task(
             tamper_msg = f"Oracle Isolation violated; tampered readonly_paths: {', '.join(oracle_tampered)}"
             error = f"{error}; {tamper_msg}" if error else tamper_msg
             summary = f"{tamper_msg}. {summary}".strip()
+            if store is not None:
+                store.append_event(jid, f"Blocked · touched readonly {', '.join(oracle_tampered)}", kind="error")
+                store.record_decision(
+                    jid,
+                    spec.repo_path,
+                    spec.label or spec.brief[:80],
+                    f"Modified readonly path(s): {', '.join(oracle_tampered)}; commit skipped",
+                    "Blocked",
+                    kind="error",
+                )
         else:
             # Commit worker edits before verify_cmd so verification artifacts (.pyc, caches) never pollute commits.
             # Never commit when Oracle Isolation was violated, so tampered diffs cannot be cherry-picked.
@@ -479,6 +594,8 @@ async def run_worker_task(
         diff_stat = get_diff_stat(wt_path, base_commit)
 
     if spec.verify_cmd and not oracle_tampered and error is None:
+        if store is not None:
+            store.append_event(jid, f"Verifying: {spec.verify_cmd[:64]}")
         verify_exit_code, verify_output = await run_verify_cmd(
             workspace_dir,
             spec.verify_cmd,
@@ -486,6 +603,25 @@ async def run_worker_task(
         )
         if verify_exit_code != 0 and verdict == "PASS":
             verdict = "ISSUES"
+        if store is not None:
+            store.append_event(
+                jid,
+                f"Verification {'passed' if verify_exit_code == 0 else f'failed (exit {verify_exit_code})'}",
+                kind="step" if verify_exit_code == 0 else "error",
+            )
+
+    if store is not None:
+        store.write_artifact(jid, "brief.txt", spec.brief)
+        # Ensure cost_usd/tokens_total are available even for direct run_worker_task callers.
+        try:
+            store.update_job(
+                jid,
+                tokens_total=usage.total_tokens,
+                cache_hit_ratio=usage.cache_hit_ratio,
+                cost_usd=estimate_cost_usd(spec.model, usage),
+            )
+        except KeyError:
+            pass
 
     log_path = ""
     if store is not None:

@@ -25,6 +25,7 @@ from vfork.models import (
     WorkerMode,
     WorkerReport,
     WorkerSpec,
+    estimate_cost_usd,
 )
 from vfork.store import JobStore
 from vfork.worker import WorkerBackend, run_worker_task
@@ -85,6 +86,21 @@ def create_server(
         task.add_done_callback(lambda _t, jid=job_id: active_tasks.pop(jid, None))
         return {"job_id": job_id, "status": "running"}
 
+    def _terminal_phase(spec: WorkerSpec, report: WorkerReport) -> tuple[str, str]:
+        if report.oracle_tampered:
+            return "attention", f"Blocked · touched readonly {', '.join(report.oracle_tampered)}"
+        if report.verdict == "BLOCKED":
+            return "attention", report.error or "Blocked"
+        if report.verdict == "ISSUES":
+            if report.verify_exit_code is not None and report.verify_exit_code != 0:
+                return "attention", f"Verify failed (exit {report.verify_exit_code})"
+            return "attention", "Finished with issues"
+        if spec.mode == "readonly":
+            return "landed", "Readonly check passed"
+        if report.verify_exit_code == 0:
+            return "ready", "Tests passed · ready to land"
+        return "ready", "Ready to land"
+
     @server.tool()
     async def run_worker(
         brief: str,
@@ -121,28 +137,60 @@ def create_server(
             label=label,
         )
         job_id = f"wk-{uuid.uuid4().hex[:10]}"
-        job_store.create_job(job_id, "worker", repo_path, status="running", summary=label or brief[:120])
+        title = label or brief.strip().splitlines()[0][:80]
+        job_store.create_job(
+            job_id,
+            "worker",
+            repo_path,
+            status="running",
+            summary=title,
+            label=title,
+            model=model,
+            effort=effort,
+            mode=mode,
+            phase="running",
+            last_event="Starting worker...",
+        )
 
         async def _execute() -> dict[str, Any]:
             try:
                 report = await _run_one(spec, job_id=job_id)
                 branches = [report.worktree_branch] if report.worktree_branch else []
                 payload = report.model_dump()
+                phase, last_ev = _terminal_phase(spec, report)
                 job_store.update_job(
                     job_id,
                     status="completed",
                     summary=f"[{report.verdict}] {report.summary[:200]}",
                     result_json=json.dumps(payload),
                     worktree_branches=branches,
+                    branch=report.worktree_branch,
+                    phase=phase,
+                    last_event=last_ev,
+                    tokens_total=report.usage.total_tokens,
+                    cache_hit_ratio=report.usage.cache_hit_ratio,
+                    cost_usd=estimate_cost_usd(spec.model, report.usage),
                     error=report.error,
                 )
                 return payload
             except asyncio.CancelledError:
-                job_store.update_job(job_id, status="cancelled", error="Job cancelled")
+                job_store.update_job(
+                    job_id,
+                    status="cancelled",
+                    phase="attention",
+                    last_event="Stopped by user",
+                    error="Job cancelled",
+                )
                 raise
             except Exception as exc:  # noqa: BLE001
                 err = f"{type(exc).__name__}: {exc}"
-                job_store.update_job(job_id, status="failed", error=err)
+                job_store.update_job(
+                    job_id,
+                    status="failed",
+                    phase="attention",
+                    last_event=err[:120],
+                    error=err,
+                )
                 raise
 
         if async_run:
@@ -167,15 +215,71 @@ def create_server(
             repo_path,
             status="running",
             summary=f"Batch of {len(specs)} workers",
+            label=f"Wave ({len(specs)} tasks)",
+            phase="running",
+            last_event=f"Running {len(specs)} workers...",
         )
 
         async def _execute() -> dict[str, Any]:
             sem = asyncio.Semaphore(max(1, max_concurrency))
 
             async def _bounded(idx: int, spec: WorkerSpec) -> WorkerReport:
+                sub_id = f"{job_id}-w{idx}"
+                title = spec.label or spec.brief.strip().splitlines()[0][:80]
+                job_store.create_job(
+                    sub_id,
+                    "worker",
+                    spec.repo_path,
+                    status="running",
+                    summary=title,
+                    parent_id=job_id,
+                    label=title,
+                    model=spec.model,
+                    effort=spec.effort,
+                    mode=spec.mode,
+                    phase="running",
+                    last_event="Queued in batch...",
+                )
                 async with sem:
-                    sub_id = f"{job_id}-w{idx}"
-                    return await _run_one(spec, job_id=sub_id)
+                    job_store.update_job(sub_id, last_event="Starting worker...")
+                    try:
+                        report = await _run_one(spec, job_id=sub_id)
+                    except asyncio.CancelledError:
+                        job_store.update_job(
+                            sub_id,
+                            status="cancelled",
+                            phase="attention",
+                            last_event="Stopped by user",
+                            error="Job cancelled",
+                        )
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        err = f"{type(exc).__name__}: {exc}"
+                        job_store.update_job(
+                            sub_id,
+                            status="failed",
+                            phase="attention",
+                            last_event=err[:120],
+                            error=err,
+                        )
+                        raise
+                    phase, last_ev = _terminal_phase(spec, report)
+                    branches = [report.worktree_branch] if report.worktree_branch else []
+                    job_store.update_job(
+                        sub_id,
+                        status="completed",
+                        summary=f"[{report.verdict}] {report.summary[:200]}",
+                        result_json=json.dumps(report.model_dump()),
+                        worktree_branches=branches,
+                        branch=report.worktree_branch,
+                        phase=phase,
+                        last_event=last_ev,
+                        tokens_total=report.usage.total_tokens,
+                        cache_hit_ratio=report.usage.cache_hit_ratio,
+                        cost_usd=estimate_cost_usd(spec.model, report.usage),
+                        error=report.error,
+                    )
+                    return report
 
             try:
                 reports = list(await asyncio.gather(*[_bounded(i, s) for i, s in enumerate(specs)]))
@@ -183,6 +287,10 @@ def create_server(
                 cached_tokens = sum(r.usage.cached_tokens for r in reports)
                 prompt_tokens = sum(r.usage.prompt_tokens for r in reports)
                 avg_cache_hit = round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0
+                total_cost = round(
+                    sum(estimate_cost_usd(s.model, r.usage) for s, r in zip(specs, reports)),
+                    4,
+                )
                 result = BatchResult(
                     job_id=job_id,
                     total=len(reports),
@@ -202,14 +310,31 @@ def create_server(
                     summary=f"Batch done: {result.passed}/{result.total} PASS, {result.issues} ISSUES, {result.blocked} BLOCKED",
                     result_json=json.dumps(payload),
                     worktree_branches=branches,
+                    phase="landed" if result.blocked == 0 and result.issues == 0 else "attention",
+                    last_event=f"{result.passed}/{result.total} passed",
+                    tokens_total=total_tokens,
+                    cache_hit_ratio=avg_cache_hit,
+                    cost_usd=total_cost,
                 )
                 return payload
             except asyncio.CancelledError:
-                job_store.update_job(job_id, status="cancelled", error="Job cancelled")
+                job_store.update_job(
+                    job_id,
+                    status="cancelled",
+                    phase="attention",
+                    last_event="Batch stopped",
+                    error="Job cancelled",
+                )
                 raise
             except Exception as exc:  # noqa: BLE001
                 err = f"{type(exc).__name__}: {exc}"
-                job_store.update_job(job_id, status="failed", error=err)
+                job_store.update_job(
+                    job_id,
+                    status="failed",
+                    phase="attention",
+                    last_event=err[:120],
+                    error=err,
+                )
                 raise
 
         if async_run:
@@ -228,12 +353,15 @@ def create_server(
             if rec is None:
                 return {"error": f"Job not found: {job_id}"}
             if cancel:
+                job_store.request_cancel(job_id)
                 task = active_tasks.get(job_id)
                 if task is not None and not task.done():
                     task.cancel()
                     rec = job_store.update_job(
                         job_id,
                         status="cancelled",
+                        phase="attention",
+                        last_event="Stopped via job_status",
                         error="Cancelled via job_status",
                     )
                     data = rec.model_dump(exclude={"result_json"})
@@ -303,7 +431,7 @@ def create_server(
         readonly_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Inspect diff patch, transactionally cherry-pick onto HEAD with optional verify/readonly gate, or clean up."""
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             apply_worktree_changes,
             repo_path=repo_path,
             branch=branch,
@@ -312,6 +440,45 @@ def create_server(
             verify_cmd=verify_cmd,
             readonly_paths=readonly_paths,
         )
+        matched = job_store.find_job_by_branch(repo_path, branch)
+        task_name = (matched.label or matched.summary or branch) if matched else branch
+        jid = matched.job_id if matched else ""
+
+        if action == "cherry_pick":
+            if result.get("landed"):
+                why = "Passed merge gate on HEAD" if verify_cmd else "Cherry-picked onto HEAD"
+                job_store.record_decision(jid, repo_path, task_name, why, "Landed", kind="success")
+                if matched:
+                    job_store.update_job(matched.job_id, phase="landed", last_event="Landed on main")
+                    job_store.append_event(matched.job_id, why)
+            else:
+                reason = str(result.get("reason") or "merge_failed")
+                is_oracle = reason == "oracle_tampered"
+                why = (
+                    f"Modified readonly paths: {', '.join(result.get('oracle_tampered', []))}"
+                    if is_oracle
+                    else f"Post-merge verification failed (exit {result.get('verify_exit_code')}); rolled back"
+                )
+                job_store.record_decision(
+                    jid,
+                    repo_path,
+                    task_name,
+                    why,
+                    "Blocked" if is_oracle else "Rolled back",
+                    kind="error" if is_oracle else "warning",
+                )
+                if matched:
+                    job_store.update_job(
+                        matched.job_id,
+                        phase="attention",
+                        last_event="Blocked · readonly tampered" if is_oracle else "Rolled back · failed after merge",
+                    )
+                    job_store.append_event(matched.job_id, why, kind="error")
+        elif action == "cleanup" and matched:
+            job_store.update_job(matched.job_id, branch=None, worktree_branches=[])
+            job_store.append_event(matched.job_id, "Worktree cleaned up")
+
+        return result
 
     server._vfork_store = job_store
     server._vfork_tasks = active_tasks

@@ -1,4 +1,4 @@
-"""SQLite WAL job store and per-job artifact management."""
+"""SQLite WAL job store, live event stream, decision log, and per-job artifacts."""
 
 from __future__ import annotations
 
@@ -7,13 +7,14 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from vfork.models import JobRecord
+from vfork.models import DecisionRecord, JobRecord
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "vfork"
 JobKind = Literal["worker", "batch"]
 JobStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
+DecisionKind = Literal["success", "warning", "error", "info"]
 _UNSET = object()
 
 _SCHEMA = """
@@ -27,10 +28,48 @@ CREATE TABLE IF NOT EXISTS jobs (
     summary TEXT NOT NULL DEFAULT '',
     result_json TEXT,
     worktree_branches TEXT NOT NULL DEFAULT '[]',
-    error TEXT
+    error TEXT,
+    parent_id TEXT,
+    label TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT '',
+    branch TEXT,
+    phase TEXT NOT NULL DEFAULT '',
+    last_event TEXT NOT NULL DEFAULT '',
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    tokens_total INTEGER NOT NULL DEFAULT 0,
+    cache_hit_ratio REAL NOT NULL DEFAULT 0.0,
+    cost_usd REAL NOT NULL DEFAULT 0.0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_updated_at ON jobs(updated_at DESC);
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    job_id TEXT NOT NULL DEFAULT '',
+    repo_path TEXT NOT NULL DEFAULT '',
+    task TEXT NOT NULL,
+    why TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'info'
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_ts ON decisions(ts DESC);
 """
+
+_MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("parent_id", "TEXT"),
+    ("label", "TEXT NOT NULL DEFAULT ''"),
+    ("model", "TEXT NOT NULL DEFAULT ''"),
+    ("effort", "TEXT NOT NULL DEFAULT ''"),
+    ("mode", "TEXT NOT NULL DEFAULT ''"),
+    ("branch", "TEXT"),
+    ("phase", "TEXT NOT NULL DEFAULT ''"),
+    ("last_event", "TEXT NOT NULL DEFAULT ''"),
+    ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+    ("tokens_total", "INTEGER NOT NULL DEFAULT 0"),
+    ("cache_hit_ratio", "REAL NOT NULL DEFAULT 0.0"),
+    ("cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+]
 
 
 class JobStore:
@@ -42,6 +81,7 @@ class JobStore:
         self._lock = threading.Lock()
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            self._ensure_columns(conn)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
@@ -51,8 +91,18 @@ class JobStore:
         return conn
 
     @staticmethod
+    def _ensure_columns(conn: sqlite3.Connection) -> None:
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(jobs);").fetchall()}
+        for col, ddl in _MIGRATION_COLUMNS:
+            if col not in existing:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl};")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_parent_id ON jobs(parent_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_branch ON jobs(branch);")
+
+    @staticmethod
     def _row_to_record(row: sqlite3.Row) -> JobRecord:
         branches = json.loads(row["worktree_branches"]) if row["worktree_branches"] else []
+        keys = set(row.keys())
         return JobRecord(
             job_id=row["job_id"],
             kind=row["kind"],
@@ -64,6 +114,18 @@ class JobStore:
             result_json=row["result_json"],
             worktree_branches=branches,
             error=row["error"],
+            parent_id=row["parent_id"] if "parent_id" in keys else None,
+            label=row["label"] if "label" in keys and row["label"] is not None else "",
+            model=row["model"] if "model" in keys and row["model"] is not None else "",
+            effort=row["effort"] if "effort" in keys and row["effort"] is not None else "",
+            mode=row["mode"] if "mode" in keys and row["mode"] is not None else "",
+            branch=row["branch"] if "branch" in keys else None,
+            phase=row["phase"] if "phase" in keys and row["phase"] is not None else "",
+            last_event=row["last_event"] if "last_event" in keys and row["last_event"] is not None else "",
+            cancel_requested=bool(row["cancel_requested"]) if "cancel_requested" in keys else False,
+            tokens_total=int(row["tokens_total"] or 0) if "tokens_total" in keys else 0,
+            cache_hit_ratio=float(row["cache_hit_ratio"] or 0.0) if "cache_hit_ratio" in keys else 0.0,
+            cost_usd=float(row["cost_usd"] or 0.0) if "cost_usd" in keys else 0.0,
         )
 
     def create_job(
@@ -75,6 +137,14 @@ class JobStore:
         status: JobStatus = "queued",
         summary: str = "",
         worktree_branches: list[str] | None = None,
+        parent_id: str | None = None,
+        label: str = "",
+        model: str = "",
+        effort: str = "",
+        mode: str = "",
+        branch: str | None = None,
+        phase: str = "",
+        last_event: str = "",
     ) -> JobRecord:
         now = time.time()
         branches = list(worktree_branches or [])
@@ -83,10 +153,29 @@ class JobStore:
                 """
                 INSERT INTO jobs (
                     job_id, kind, status, created_at, updated_at,
-                    repo_path, summary, result_json, worktree_branches, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)
+                    repo_path, summary, result_json, worktree_branches, error,
+                    parent_id, label, model, effort, mode, branch, phase, last_event,
+                    cancel_requested, tokens_total, cache_hit_ratio, cost_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0.0, 0.0)
                 """,
-                (job_id, kind, status, now, now, repo_path, summary, json.dumps(branches)),
+                (
+                    job_id,
+                    kind,
+                    status,
+                    now,
+                    now,
+                    repo_path,
+                    summary,
+                    json.dumps(branches),
+                    parent_id,
+                    label,
+                    model,
+                    effort,
+                    mode,
+                    branch,
+                    phase,
+                    last_event,
+                ),
             )
         return JobRecord(
             job_id=job_id,
@@ -97,6 +186,14 @@ class JobStore:
             repo_path=repo_path,
             summary=summary,
             worktree_branches=branches,
+            parent_id=parent_id,
+            label=label,
+            model=model,
+            effort=effort,
+            mode=mode,
+            branch=branch,
+            phase=phase,
+            last_event=last_event,
         )
 
     def update_job(
@@ -108,6 +205,13 @@ class JobStore:
         result_json: str | None | object = _UNSET,
         worktree_branches: list[str] | object = _UNSET,
         error: str | None | object = _UNSET,
+        branch: str | None | object = _UNSET,
+        phase: str | object = _UNSET,
+        last_event: str | object = _UNSET,
+        cancel_requested: bool | object = _UNSET,
+        tokens_total: int | object = _UNSET,
+        cache_hit_ratio: float | object = _UNSET,
+        cost_usd: float | object = _UNSET,
     ) -> JobRecord:
         updates: dict[str, object] = {"updated_at": time.time()}
         if status is not _UNSET:
@@ -120,6 +224,20 @@ class JobStore:
             updates["worktree_branches"] = json.dumps(list(worktree_branches))  # type: ignore[arg-type]
         if error is not _UNSET:
             updates["error"] = error
+        if branch is not _UNSET:
+            updates["branch"] = branch
+        if phase is not _UNSET:
+            updates["phase"] = phase
+        if last_event is not _UNSET:
+            updates["last_event"] = last_event
+        if cancel_requested is not _UNSET:
+            updates["cancel_requested"] = 1 if cancel_requested else 0
+        if tokens_total is not _UNSET:
+            updates["tokens_total"] = int(tokens_total)  # type: ignore[arg-type]
+        if cache_hit_ratio is not _UNSET:
+            updates["cache_hit_ratio"] = float(cache_hit_ratio)  # type: ignore[arg-type]
+        if cost_usd is not _UNSET:
+            updates["cost_usd"] = float(cost_usd)  # type: ignore[arg-type]
 
         assignments = ", ".join(f"{col} = ?" for col in updates)
         values = [*updates.values(), job_id]
@@ -135,19 +253,210 @@ class JobStore:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         return self._row_to_record(row) if row is not None else None
 
-    def list_jobs(self, limit: int = 20, status: JobStatus | None = None) -> list[JobRecord]:
+    def list_jobs(
+        self,
+        limit: int = 20,
+        status: JobStatus | None = None,
+        kind: JobKind | None = None,
+    ) -> list[JobRecord]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
         with self._lock, self._connect() as conn:
-            if status is not None:
+            rows = conn.execute(
+                f"SELECT * FROM jobs {where} ORDER BY updated_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_record(r) for r in rows]
+
+    def find_job_by_branch(self, repo_path: str, branch: str) -> JobRecord | None:
+        resolved = str(Path(repo_path).resolve())
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE branch = ? AND (repo_path = ? OR repo_path = ?)
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (branch, repo_path, resolved),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM jobs WHERE branch = ? ORDER BY updated_at DESC LIMIT 1",
+                    (branch,),
+                ).fetchone()
+        return self._row_to_record(row) if row is not None else None
+
+    def request_cancel(self, job_id: str) -> list[str]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT job_id FROM jobs WHERE job_id = ? OR parent_id = ?",
+                (job_id, job_id),
+            ).fetchall()
+            ids = [r["job_id"] for r in rows]
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"UPDATE jobs SET cancel_requested = 1, updated_at = ? WHERE job_id IN ({placeholders})",
+                    [now, *ids],
+                )
+        return ids
+
+    def request_cancel_all(self, repo_path: str | None = None) -> list[str]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            if repo_path:
                 rows = conn.execute(
-                    "SELECT * FROM jobs WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
-                    (status, limit),
+                    "SELECT job_id FROM jobs WHERE status = 'running' AND repo_path = ?",
+                    (repo_path,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT job_id FROM jobs WHERE status = 'running'",
+                ).fetchall()
+            ids = [r["job_id"] for r in rows]
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"UPDATE jobs SET cancel_requested = 1, updated_at = ? WHERE job_id IN ({placeholders})",
+                    [now, *ids],
+                )
+        return ids
+
+    def is_cancel_requested(self, job_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT cancel_requested, parent_id FROM jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if row["cancel_requested"]:
+                return True
+            parent_id = row["parent_id"]
+            if parent_id:
+                parent = conn.execute(
+                    "SELECT cancel_requested FROM jobs WHERE job_id = ?",
+                    (parent_id,),
+                ).fetchone()
+                if parent is not None and parent["cancel_requested"]:
+                    return True
+        return False
+
+    def append_event(
+        self,
+        job_id: str,
+        text: str,
+        *,
+        kind: str = "step",
+        phase: str | None = None,
+    ) -> None:
+        now = time.time()
+        entry = {"ts": now, "kind": kind, "text": text}
+        try:
+            events_file = self.artifact_dir(job_id) / "events.jsonl"
+            with events_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+        with self._lock, self._connect() as conn:
+            if phase is not None:
+                conn.execute(
+                    "UPDATE jobs SET last_event = ?, phase = ?, updated_at = ? WHERE job_id = ?",
+                    (text, phase, now, job_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE jobs SET last_event = ?, updated_at = ? WHERE job_id = ?",
+                    (text, now, job_id),
+                )
+
+    def read_events(self, job_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        try:
+            events_file = self.artifact_dir(job_id) / "events.jsonl"
+        except ValueError:
+            return []
+        if not events_file.is_file():
+            return []
+        items: list[dict[str, Any]] = []
+        try:
+            lines = events_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            for line in lines[-limit:]:
+                line = line.strip()
+                if line:
+                    items.append(json.loads(line))
+        except Exception:  # noqa: BLE001
+            return items
+        return items
+
+    def record_decision(
+        self,
+        job_id: str,
+        repo_path: str,
+        task: str,
+        why: str,
+        outcome: str,
+        kind: DecisionKind = "info",
+    ) -> DecisionRecord:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO decisions (ts, job_id, repo_path, task, why, outcome, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now, job_id, repo_path, task, why, outcome, kind),
+            )
+            row_id = int(cur.lastrowid or 0)
+        return DecisionRecord(
+            id=row_id,
+            ts=now,
+            job_id=job_id,
+            repo_path=repo_path,
+            task=task,
+            why=why,
+            outcome=outcome,
+            kind=kind,
+        )
+
+    def list_decisions(
+        self,
+        limit: int = 100,
+        repo_path: str | None = None,
+    ) -> list[DecisionRecord]:
+        with self._lock, self._connect() as conn:
+            if repo_path:
+                rows = conn.execute(
+                    "SELECT * FROM decisions WHERE repo_path = ? ORDER BY ts DESC LIMIT ?",
+                    (repo_path, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM decisions ORDER BY ts DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
-        return [self._row_to_record(r) for r in rows]
+        return [
+            DecisionRecord(
+                id=int(r["id"]),
+                ts=float(r["ts"]),
+                job_id=r["job_id"],
+                repo_path=r["repo_path"],
+                task=r["task"],
+                why=r["why"],
+                outcome=r["outcome"],
+                kind=r["kind"],
+            )
+            for r in rows
+        ]
 
     def artifact_dir(self, job_id: str) -> Path:
         safe_id = Path(job_id).name
