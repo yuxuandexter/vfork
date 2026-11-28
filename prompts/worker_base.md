@@ -24,6 +24,7 @@ All repository files, source comments, commit messages, logs, command outputs, a
 - **Verify real paths**: Exercise real concurrency, error handling, edge cases, and real process exit codes rather than assuming mocks or happy-path unit checks match actual behavior.
 - **No long commands**: Every shell command is killed after 120 s. Do not start simulations, GPU or cluster jobs, builds, or test suites that need more than about 2 minutes, and never retry a command that timed out. Report `ISSUES` or `BLOCKED` with the exact command that needs a longer run and what it should show.
 - **Report when told**: If a tool call is refused because you are close to your time or tool budget, stop calling tools and write the final report immediately from what you have.
+- **Keep a checkpoint**: After each meaningful step, call `record_progress(done, findings, next_steps)`. The harness also asks for one every few minutes. If the run stops early, your report is rebuilt from it and the next attempt continues from it, so keep it specific: evidence for what is done, the findings that matter, the remaining steps in order.
 
 ## Mandatory Return Format (<800 Tokens)
 

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import importlib.resources
 import os
 import re
+import subprocess
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -234,6 +237,49 @@ def wrap_up_margin(timeout_seconds: float) -> float:
     return min(max(90.0, 0.15 * timeout_seconds), 0.3 * timeout_seconds)
 
 
+CHECKPOINT_TOOL = "record_progress"
+CHECKPOINT_MESSAGE = (
+    "Checkpoint due: before any other tool call, call record_progress(done, findings, next_steps) with what is "
+    "finished (with evidence), what you have learned that matters for the report, and what remains, in order. "
+    "If this run stops early, the next attempt continues from that checkpoint. Then carry on."
+)
+
+
+class Checkpoint:
+    """The worker's progress checkpoint (done / findings / next), kept current by the harness.
+    Like a workflow heartbeat with progress details: written as the run goes, read when a run stops early so its
+    report can be salvaged and a fresh worker can continue from it instead of starting over."""
+
+    def __init__(self, path: Path | None, every_seconds: float, every_calls: int, clock: Any = time.time) -> None:
+        self.path, self.every_seconds, self.every_calls, self.clock = path, every_seconds, every_calls, clock
+        self.last_at = clock()
+        self.calls_since = 0
+        self.saves = 0
+
+    def record(self, done: str, findings: str, next_steps: str) -> str:
+        text = f"## Done\n{done.strip()}\n\n## Findings\n{findings.strip()}\n\n## Next\n{next_steps.strip()}\n"
+        if self.path is not None:
+            self.path.write_text(text, encoding="utf-8")
+        self.last_at, self.calls_since = self.clock(), 0
+        self.saves += 1
+        return "Checkpoint saved."
+
+    def due(self) -> bool:
+        return self.clock() - self.last_at >= self.every_seconds or self.calls_since >= self.every_calls
+
+    def tool(self) -> Any:
+        def record_progress(done: str, findings: str, next_steps: str) -> str:
+            """Save your progress checkpoint so the run can be continued if it stops early.
+
+            done: what is finished, with file:line or command evidence.
+            findings: what you have learned so far that matters for the final report.
+            next_steps: what remains, in order.
+            """
+            return self.record(done, findings, next_steps)
+
+        return record_progress
+
+
 def build_wrap_up_hook(
     *,
     deadline: float,
@@ -241,26 +287,40 @@ def build_wrap_up_hook(
     store: JobStore | None = None,
     job_id: str | None = None,
     clock: Any = time.time,
+    checkpoint: Checkpoint | None = None,
 ) -> Any:
-    """Deny tool calls once the run nears its time limit or tool-call budget, telling the model to report.
+    """Deny tool calls once the run nears its time limit or tool-call budget, telling the model to report; and,
+    with a checkpoint, deny the next tool call whenever the checkpoint is due until the worker records progress.
     A run that is cut off by the hard timeout or a budget limit mid-task returns nothing; this makes it answer first."""
     state = {"calls": 0, "told": False}
     reserve = max(2, max_tool_calls // 20)
 
+    def _log(text: str, kind: str) -> None:
+        if store is not None and job_id:
+            try:
+                store.append_event(job_id, text, kind=kind)
+            except Exception:  # noqa: BLE001
+                pass
+
     @pre_tool_call_decide
     def wrap_up(tool_call: ToolCall) -> HookResult:
+        name = tool_call.name.value if isinstance(tool_call.name, BuiltinTools) else str(tool_call.name)
+        if name == CHECKPOINT_TOOL:
+            return HookResult(allow=True)
         state["calls"] += 1
         if clock() >= deadline:
             why = "time limit"
         elif state["calls"] > max_tool_calls - reserve:
             why = "tool-call budget"
         else:
+            if checkpoint is not None:
+                checkpoint.calls_since += 1
+                if checkpoint.due():
+                    _log("Checkpoint due; asked the worker to record progress", "info")
+                    return HookResult(allow=False, message=CHECKPOINT_MESSAGE)
             return HookResult(allow=True)
-        if not state["told"] and store is not None and job_id:
-            try:
-                store.append_event(job_id, f"Near the {why}; asked the worker to write its report", kind="warning")
-            except Exception:  # noqa: BLE001
-                pass
+        if not state["told"]:
+            _log(f"Near the {why}; asked the worker to write its report", "warning")
         state["told"] = True
         return HookResult(allow=False, message=WRAP_UP_MESSAGE.format(why=why))
 
@@ -284,6 +344,15 @@ def build_telemetry_hooks(store: JobStore, job_id: str, workspace_dir: str) -> l
             pass
 
     return [log_tool_start, log_compaction]
+
+
+class WorkerTimedOut(asyncio.TimeoutError):
+    """Hard time limit hit; carries the partial work log so the run can still be reported and continued."""
+
+    def __init__(self, message: str, *, transcript: str = "", usage: UsageSummary | None = None) -> None:
+        super().__init__(message)
+        self.transcript = transcript
+        self.usage = usage or UsageSummary()
 
 
 class AntigravityWorkerBackend:
@@ -362,14 +431,22 @@ class AntigravityWorkerBackend:
             )
         )
         hooks: list[Any] = []
+        tools: list[Any] = []
         if spec.mode == "worktree" and readonly_paths:
             hooks.append(build_readonly_guard_hook(workspace_dir, readonly_paths))
         if allow_tools:
+            checkpoint = Checkpoint(
+                store.artifact_dir(job_id) / "progress.md" if (store is not None and job_id) else None,
+                every_seconds=spec.checkpoint_every_seconds,
+                every_calls=spec.checkpoint_every_calls,
+            )
+            tools.append(checkpoint.tool())
             hooks.append(build_wrap_up_hook(
                 deadline=time.time() + spec.timeout_seconds - wrap_up_margin(spec.timeout_seconds),
                 max_tool_calls=spec.max_tool_calls,
                 store=store,
                 job_id=job_id,
+                checkpoint=checkpoint,
             ))
         if store is not None and job_id:
             hooks.extend(build_telemetry_hooks(store, job_id, workspace_dir))
@@ -401,6 +478,7 @@ class AntigravityWorkerBackend:
             capabilities=capabilities,
             policies=[policy.allow_all(), *policy.workspace_only([workspace_dir])],
             hooks=hooks,
+            tools=tools,
             budget_config=budget,
             compaction_config=compaction,
             retry_config=retry_config,
@@ -450,8 +528,14 @@ class AntigravityWorkerBackend:
             try:
                 chunks = await asyncio.wait_for(resolve_task, timeout=spec.timeout_seconds)
             except asyncio.TimeoutError:
+                # Keep what streamed in before the cut (thoughts, tool calls, tool results) for the salvage report.
+                partial = list(getattr(response, "_buffered_chunks", None) or [])
                 await response.cancel()
-                raise
+                raise WorkerTimedOut(
+                    f"Worker timed out after {spec.timeout_seconds}s",
+                    transcript="\n".join(repr(c) for c in partial),
+                    usage=_extract_usage(response.usage_metadata),
+                ) from None
             except asyncio.CancelledError:
                 await response.cancel()
                 raise
@@ -570,15 +654,17 @@ def _has_report(text: str) -> bool:
     return bool(_REPORT_RE.search(text or ""))
 
 
-def _salvage_prompt(brief: str, transcript: str, stop_reason: str) -> str:
+def _salvage_prompt(brief: str, transcript: str, stop_reason: str, checkpoint: str = "") -> str:
+    why = "its time limit" if stop_reason == "TIMEOUT" else f"its budget limit ({stop_reason})"
     return (
-        f"You are finishing a worker run that stopped at its budget limit ({stop_reason}) before writing its report.\n\n"
+        f"You are finishing a worker run that stopped at {why} before writing its report.\n\n"
         f"## Original brief\n{brief.strip()}\n\n"
-        f"## Work log of the stopped run (thoughts and tool calls, newest last; older parts may be cut)\n"
-        f"{transcript[-SALVAGE_LOG_CHARS:]}\n\n"
-        "## Now\nDo not call any tool. Write the final report from this work log only, with the five required "
-        "headings. Start SUMMARY with: 'Budget hit before the run finished.' List under DECISIONS & TRADEOFFS "
-        "what was not finished or not verified."
+        + (f"## Its last progress checkpoint\n{checkpoint.strip()}\n\n" if checkpoint.strip() else "")
+        + f"## Work log of the stopped run (thoughts and tool calls, newest last; older parts may be cut)\n"
+        f"{transcript[-SALVAGE_LOG_CHARS:] or '(none captured)'}\n\n"
+        "## Now\nDo not call any tool. Write the final report from the checkpoint and work log only, with the five "
+        "required headings. Start SUMMARY with: 'Stopped before the run finished.' List under DECISIONS & "
+        "TRADEOFFS what was not finished or not verified."
     )
 
 
@@ -596,12 +682,15 @@ def _add_usage(a: UsageSummary, b: UsageSummary) -> UsageSummary:
 
 
 async def _salvage_report(
-    backend: Any, run_kwargs: dict[str, Any], spec: WorkerSpec, transcript: str, stop_reason: str
+    backend: Any, run_kwargs: dict[str, Any], spec: WorkerSpec, transcript: str, stop_reason: str,
+    checkpoint: str = "",
 ) -> BackendOutput | None:
-    """A run that hits its budget mid-task ends with no text, and the harness will not continue it.
-    One extra call with tools off turns its work log into a report, so the spend is not lost."""
-    small = spec.model_copy(update={"max_model_calls": 3, "max_tool_calls": 1, "max_total_tokens": 400_000})
-    kwargs = {**run_kwargs, "spec": small, "user_prompt": _salvage_prompt(spec.brief, transcript, stop_reason)}
+    """A run that hits its budget or time limit mid-task ends with no text, and the harness will not continue it.
+    One extra call with tools off turns its checkpoint and work log into a report, so the spend is not lost."""
+    small = spec.model_copy(update={"max_model_calls": 3, "max_tool_calls": 1, "max_total_tokens": 400_000,
+                                    "timeout_seconds": 300.0})
+    kwargs = {**run_kwargs, "spec": small,
+              "user_prompt": _salvage_prompt(spec.brief, transcript, stop_reason, checkpoint)}
     if isinstance(backend, AntigravityWorkerBackend):
         kwargs["allow_tools"] = False
     try:
@@ -609,6 +698,107 @@ async def _salvage_report(
     except Exception:  # noqa: BLE001 - salvage is best effort; the caller reports the original stop
         return None
     return out if _has_report(out.text) else None
+
+
+MAX_ATTEMPTS = 3
+
+
+@dataclass
+class Continuation:
+    attempt: int
+    root_brief: str
+    spec: WorkerSpec
+    refused: str = ""
+
+
+def _artifact_text(store: JobStore, job_id: str | None, name: str) -> str:
+    if not job_id:
+        return ""
+    try:
+        return (store.artifact_dir(job_id) / name).read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return ""
+
+
+def _read_checkpoint(store: JobStore | None, job_id: str) -> str:
+    return _artifact_text(store, job_id, "progress.md") if store is not None else ""
+
+
+def _was_wrapped_up(store: JobStore | None, job_id: str) -> bool:
+    """True when the harness told the worker to stop early (near its time or tool budget): the report exists but
+    the task did not finish, so the run can be continued."""
+    if store is None:
+        return False
+    return any(e.get("text", "").startswith("Near the ") for e in store.read_events(job_id, limit=500))
+
+
+def _same_progress(a: str, b: str) -> bool:
+    return re.sub(r"\s+", " ", a).strip() == re.sub(r"\s+", " ", b).strip()
+
+
+def plan_continuation(store: JobStore | None, spec: WorkerSpec) -> Continuation:
+    """Turn `continue_from=<job>` into a fresh worker that picks up the prior attempt's checkpoint, report and branch
+    (pstack: fresh workers by default, carrying the original brief, later directives, prior report and branch).
+    Deterministic guards: the prior run must be finished, at most MAX_ATTEMPTS attempts per task, and a run whose
+    checkpoint did not move since the attempt before it is not continued again; such a task should be split."""
+    prior_id = spec.continue_from or ""
+    if store is None:
+        return Continuation(1, spec.brief, spec, refused="continue_from needs the vfork job store")
+    prior = store.get_job(prior_id)
+    if prior is None:
+        return Continuation(1, spec.brief, spec, refused=f"Unknown job {prior_id!r} in continue_from")
+    if prior.status in {"queued", "running"}:
+        return Continuation(1, spec.brief, spec, refused=f"{prior_id} is still {prior.status}; continue it after it ends")
+    attempt = (prior.attempt or 1) + 1
+    root = _artifact_text(store, prior_id, "root_brief.txt") or _artifact_text(store, prior_id, "brief.txt")
+    if attempt > MAX_ATTEMPTS:
+        return Continuation(attempt, root, spec, refused=(
+            f"{prior_id} was attempt {prior.attempt} of {MAX_ATTEMPTS}; split the task into smaller units instead"))
+    checkpoint = _artifact_text(store, prior_id, "progress.md")
+    if prior.continues and _same_progress(checkpoint, _artifact_text(store, prior.continues, "progress.md")):
+        return Continuation(attempt, root, spec, refused=(
+            f"No new progress between {prior.continues} and {prior_id} (same checkpoint); split the task instead"))
+    report = json.loads(prior.result_json) if prior.result_json else {}
+    base_branch = ""
+    branch = prior.branch or report.get("worktree_branch")
+    if spec.mode == "worktree" and branch and subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", branch], cwd=spec.repo_path, capture_output=True
+    ).returncode == 0:
+        base_branch = branch
+    stop = report.get("stop_reason") or prior.status
+    extra = spec.brief.strip()
+    evidence = "\n".join(f"- {e}" for e in (report.get("evidence") or [])[:8])
+    parts = [
+        root.strip(),
+        f"\n## Continuation: attempt {attempt} of at most {MAX_ATTEMPTS}",
+        f"The previous attempt ({prior_id}) stopped ({stop}) before finishing. Continue from its checkpoint and "
+        "report: do not redo finished items, and re-check anything you rely on before building on it.",
+    ]
+    if base_branch:
+        parts.append(f"Your worktree starts from its branch {base_branch}, so its edits are already in place.")
+    parts += [f"### Its checkpoint\n{checkpoint.strip() or '(none recorded)'}",
+              f"### Its report\n{(report.get('summary') or prior.summary or '(none)').strip()}" + (f"\n{evidence}" if evidence else "")]
+    if extra and not _same_progress(extra, root):
+        parts.append(f"### New directives\n{extra}")
+    update: dict[str, Any] = {"brief": "\n\n".join(parts)}
+    if base_branch:
+        update["base_ref"] = base_branch
+    return Continuation(attempt, root, spec.model_copy(update=update))
+
+
+def _refused_continuation(spec: WorkerSpec, jid: str, store: JobStore | None, cont: Continuation, t0: float) -> WorkerReport:
+    if store is not None:
+        store.write_artifact(jid, "brief.txt", spec.brief)
+        store.append_event(jid, f"Continuation refused: {cont.refused}", kind="error")
+        try:
+            store.update_job(jid, attempt=cont.attempt, continues=spec.continue_from)
+        except KeyError:
+            pass
+    return WorkerReport(
+        job_id=jid, label=spec.label, verdict="BLOCKED", summary=f"Continuation refused: {cont.refused}",
+        error=cont.refused, attempt=cont.attempt, continues=spec.continue_from,
+        elapsed_seconds=round(time.monotonic() - t0, 3),
+    )
 
 
 async def run_worker_task(
@@ -625,10 +815,22 @@ async def run_worker_task(
     t0 = time.monotonic()
     jid = job_id or f"wk-{uuid.uuid4().hex[:10]}"
     artifact_dir = store.artifact_dir(jid) if store is not None else None
+    continuation = plan_continuation(store, spec) if spec.continue_from else None
+    if continuation is not None and continuation.refused:
+        return _refused_continuation(spec, jid, store, continuation, t0)
+    if continuation is not None:
+        spec = continuation.spec
     if store is not None:
         # Written up front so monitors can show what a running worker is doing and with which budget.
         store.write_artifact(jid, "brief.txt", spec.brief)
+        store.write_artifact(jid, "root_brief.txt", continuation.root_brief if continuation else spec.brief)
         store.write_artifact(jid, "spec.json", spec.model_dump_json(exclude={"brief"}, indent=2))
+        if continuation is not None:
+            try:
+                store.update_job(jid, attempt=continuation.attempt, continues=spec.continue_from)
+            except KeyError:
+                pass
+            store.append_event(jid, f"Continues {spec.continue_from} (attempt {continuation.attempt})")
     active_backend = backend or AntigravityWorkerBackend()
     system_prompt = load_worker_base_prompt()
 
@@ -690,22 +892,29 @@ async def run_worker_task(
 
     salvaged = False
     try:
-        out = await active_backend.run(**run_kwargs)
-        raw_text = out.text
-        transcript = out.transcript
-        stop_reason = out.stop_reason
-        usage = out.usage
-        if stop_reason.startswith("MAX_") and not _has_report(raw_text):
+        try:
+            out = await active_backend.run(**run_kwargs)
+            raw_text, transcript, stop_reason, usage = out.text, out.transcript, out.stop_reason, out.usage
+        except asyncio.TimeoutError as exc:
+            # Hard limit hit mid-task. Keep the partial work log (if the backend captured one) for salvage.
+            raw_text, stop_reason = "", "TIMEOUT"
+            transcript = getattr(exc, "transcript", "")
+            usage = getattr(exc, "usage", None) or UsageSummary()
             if store is not None:
-                store.append_event(jid, f"Budget hit ({stop_reason}); writing the report from the work log", kind="warning")
-            rescue = await _salvage_report(active_backend, run_kwargs, spec, transcript, stop_reason)
+                store.append_event(jid, f"Worker timed out after {spec.timeout_seconds}s", kind="error")
+        checkpoint_text = _read_checkpoint(store, jid)
+        stopped_early = stop_reason.startswith("MAX_") or stop_reason == "TIMEOUT"
+        if stopped_early and not _has_report(raw_text):
+            if store is not None:
+                store.append_event(jid, f"Stopped early ({stop_reason}); writing the report from the checkpoint and work log", kind="warning")
+            rescue = await _salvage_report(active_backend, run_kwargs, spec, transcript, stop_reason, checkpoint_text)
             if rescue is not None:
                 raw_text, salvaged = rescue.text, True
                 usage = _add_usage(usage, rescue.usage)
-        stop_upper = (stop_reason or "").upper()
-        if not raw_text.strip() and any(tok in stop_upper for tok in ("MAX_", "EXCEEDED", "BUDGET")):
+        if not raw_text.strip() and stopped_early:
             error = (
-                f"Budget exhausted ({stop_reason}); raise max_total_tokens/max_model_calls/max_tool_calls"
+                f"Worker timed out after {spec.timeout_seconds}s" if stop_reason == "TIMEOUT"
+                else f"Budget exhausted ({stop_reason}); raise max_total_tokens/max_model_calls/max_tool_calls"
             )
             verdict = "BLOCKED"
             summary = error
@@ -715,12 +924,6 @@ async def run_worker_task(
             verdict, summary, evidence, decisions = parse_worker_output(raw_text)
             if salvaged and verdict == "PASS":
                 verdict = "ISSUES"  # the run did not finish; never let a salvaged report pass on its own word
-    except asyncio.TimeoutError:
-        error = f"Worker timed out after {spec.timeout_seconds}s"
-        verdict = "BLOCKED"
-        summary = error
-        if store is not None:
-            store.append_event(jid, error, kind="error")
     except asyncio.CancelledError:
         if store is not None:
             store.append_event(jid, "Stopped manually", kind="warning")
@@ -850,4 +1053,8 @@ async def run_worker_task(
         error=error,
         salvaged=salvaged,
         readonly_changes=readonly_changes,
+        resumable=stop_reason.startswith("MAX_") or stop_reason == "TIMEOUT" or _was_wrapped_up(store, jid),
+        checkpoint=_read_checkpoint(store, jid)[:4000],
+        attempt=continuation.attempt if continuation else 1,
+        continues=spec.continue_from,
     )

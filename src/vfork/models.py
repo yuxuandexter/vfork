@@ -26,6 +26,9 @@ class WorkerSpec(BaseModel):
     compaction_threshold: int = 160_000
     timeout_seconds: float = 1200.0
     offline: bool = False
+    continue_from: str | None = None
+    checkpoint_every_seconds: float = 300.0
+    checkpoint_every_calls: int = 25
     sandbox: bool = False
     label: str = ""
 
@@ -59,6 +62,10 @@ class WorkerReport(BaseModel):
     error: str | None = None
     salvaged: bool = False
     readonly_changes: list[str] = Field(default_factory=list)
+    resumable: bool = False
+    checkpoint: str = ""
+    attempt: int = 1
+    continues: str | None = None
 
 
 class BatchResult(BaseModel):
@@ -97,6 +104,8 @@ class JobRecord(BaseModel):
     cache_hit_ratio: float = 0.0
     cost_usd: float = 0.0
     session_id: str = ""
+    attempt: int = 1
+    continues: str | None = None
 
 
 class DecisionRecord(BaseModel):

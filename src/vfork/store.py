@@ -74,6 +74,8 @@ _MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("cache_hit_ratio", "REAL NOT NULL DEFAULT 0.0"),
     ("cost_usd", "REAL NOT NULL DEFAULT 0.0"),
     ("session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("attempt", "INTEGER NOT NULL DEFAULT 1"),
+    ("continues", "TEXT"),
 ]
 
 
@@ -133,6 +135,8 @@ class JobStore:
             cache_hit_ratio=float(row["cache_hit_ratio"] or 0.0) if "cache_hit_ratio" in keys else 0.0,
             cost_usd=float(row["cost_usd"] or 0.0) if "cost_usd" in keys else 0.0,
             session_id=(row["session_id"] or "") if "session_id" in keys else "",
+            attempt=int(row["attempt"] or 1) if "attempt" in keys else 1,
+            continues=row["continues"] if "continues" in keys else None,
         )
 
     def create_job(
@@ -222,6 +226,8 @@ class JobStore:
         tokens_total: int | object = _UNSET,
         cache_hit_ratio: float | object = _UNSET,
         cost_usd: float | object = _UNSET,
+        attempt: int | object = _UNSET,
+        continues: str | None | object = _UNSET,
     ) -> JobRecord:
         updates: dict[str, object] = {"updated_at": time.time()}
         if status is not _UNSET:
@@ -248,6 +254,10 @@ class JobStore:
             updates["cache_hit_ratio"] = float(cache_hit_ratio)  # type: ignore[arg-type]
         if cost_usd is not _UNSET:
             updates["cost_usd"] = float(cost_usd)  # type: ignore[arg-type]
+        if attempt is not _UNSET:
+            updates["attempt"] = int(attempt)  # type: ignore[arg-type]
+        if continues is not _UNSET:
+            updates["continues"] = continues
 
         assignments = ", ".join(f"{col} = ?" for col in updates)
         values = [*updates.values(), job_id]

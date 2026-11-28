@@ -221,3 +221,130 @@ def test_wrap_up_hook_denies_tools_near_the_time_limit_and_tool_budget(temp_stor
     assert results == [True] * 8 + [False, False]  # last 2 calls held back for the report
 
     assert wrap_up_margin(1800) == 270 and wrap_up_margin(600) == 90 and wrap_up_margin(40) == 12
+
+
+# ---------------------------------------------------------------- 0.113: checkpoints and continuation
+
+def _decide(hook, name="run_command"):
+    from google.antigravity.types import ToolCall
+
+    r = hook(ToolCall(name=name, args={"command": "ls"}))
+    return asyncio.run(r) if asyncio.iscoroutine(r) else r
+
+
+def test_checkpoint_is_enforced_by_the_harness(tmp_path: Path) -> None:
+    from vfork.worker import CHECKPOINT_TOOL, Checkpoint, build_wrap_up_hook
+
+    now = {"t": 0.0}
+    cp = Checkpoint(tmp_path / "progress.md", every_seconds=300, every_calls=3, clock=lambda: now["t"])
+    hook = build_wrap_up_hook(deadline=10**9, max_tool_calls=1000, checkpoint=cp, clock=lambda: now["t"])
+    assert [_decide(hook).allow for _ in range(2)] == [True, True]
+    res = _decide(hook)  # third call since the last checkpoint
+    assert not res.allow and "record_progress" in res.message
+    assert _decide(hook, CHECKPOINT_TOOL).allow  # the checkpoint tool itself is never blocked
+    assert cp.tool()(done="read a.py", findings="bug at a.py:3", next_steps="fix it") == "Checkpoint saved."
+    assert "bug at a.py:3" in (tmp_path / "progress.md").read_text()
+    assert _decide(hook).allow  # counter reset
+    now["t"] = 301.0
+    assert not _decide(hook).allow  # time-based checkpoint
+
+
+def test_hard_timeout_is_salvaged_from_checkpoint_and_partial_log(temp_git_repo: Path, temp_store: JobStore) -> None:
+    from vfork.worker import WorkerTimedOut
+
+    class TimesOut(ScriptedBackend):
+        async def run(self, **kw):  # type: ignore[override]
+            self.prompts.append(kw["user_prompt"])
+            if len(self.prompts) == 1:
+                temp_store.write_artifact("wk-to", "progress.md", "## Done\nread app.py\n## Next\nwrite tests\n")
+                raise WorkerTimedOut("Worker timed out after 60s", transcript="Thought: app.py has MULTIPLIER")
+            return _out("VERDICT: ISSUES\n\nSUMMARY:\nStopped before the run finished. Read app.py.\n")
+
+    backend = TimesOut([])
+    spec = WorkerSpec(brief="Audit app.py", repo_path=str(temp_git_repo), timeout_seconds=60)
+    report = asyncio.run(run_worker_task(spec, job_id="wk-to", store=temp_store, backend=backend))
+    assert "its time limit" in backend.prompts[1] and "read app.py" in backend.prompts[1]
+    assert "app.py has MULTIPLIER" in backend.prompts[1]
+    assert report.stop_reason == "TIMEOUT" and report.salvaged and report.resumable
+    assert report.verdict == "ISSUES" and "read app.py" in report.checkpoint
+
+
+def _finished(store: JobStore, jid: str, *, attempt: int = 1, continues: str | None = None,
+              progress: str = "", branch: str | None = None) -> None:
+    store.create_job(jid, "worker", "/r", status="completed")
+    store.update_job(jid, attempt=attempt, continues=continues, branch=branch,
+                     result_json=json.dumps({"summary": f"summary of {jid}", "stop_reason": "TIMEOUT",
+                                             "evidence": [f"evidence {jid}"]}))
+    store.write_artifact(jid, "root_brief.txt", "ROOT BRIEF: audit the parser")
+    if progress:
+        store.write_artifact(jid, "progress.md", progress)
+
+
+def test_continue_from_carries_brief_checkpoint_report_and_counts_attempts(temp_git_repo: Path, temp_store: JobStore) -> None:
+    _finished(temp_store, "a1", progress="## Done\nstep 1\n")
+    backend = ScriptedBackend([_out("VERDICT: PASS\n\nSUMMARY:\nfinished\n")])
+    spec = WorkerSpec(brief="also check the lexer", repo_path=str(temp_git_repo), continue_from="a1")
+    temp_store.create_job("a2", "worker", str(temp_git_repo), status="running")
+    report = asyncio.run(run_worker_task(spec, job_id="a2", store=temp_store, backend=backend))
+    brief = backend.prompts[0]
+    for part in ("ROOT BRIEF: audit the parser", "attempt 2 of at most 3", "step 1", "summary of a1",
+                 "evidence a1", "also check the lexer"):
+        assert part in brief, part
+    assert report.attempt == 2 and report.continues == "a1"
+    assert temp_store.get_job("a2").attempt == 2 and temp_store.get_job("a2").continues == "a1"
+    assert (temp_store.artifact_dir("a2") / "root_brief.txt").read_text() == "ROOT BRIEF: audit the parser"
+
+
+def test_continue_from_refuses_running_exhausted_and_stuck_chains(temp_git_repo: Path, temp_store: JobStore) -> None:
+    def attempt_on(prior: str, jid: str):
+        temp_store.create_job(jid, "worker", str(temp_git_repo), status="running")
+        backend = ScriptedBackend([_out("VERDICT: PASS\n\nSUMMARY:\nx\n")])
+        spec = WorkerSpec(brief="", repo_path=str(temp_git_repo), continue_from=prior)
+        return asyncio.run(run_worker_task(spec, job_id=jid, store=temp_store, backend=backend)), backend
+
+    temp_store.create_job("busy", "worker", "/r", status="running")
+    report, backend = attempt_on("busy", "c-busy")
+    assert report.verdict == "BLOCKED" and "still running" in report.error and not backend.prompts
+
+    _finished(temp_store, "x3", attempt=3, progress="p")
+    report, backend = attempt_on("x3", "c-x4")
+    assert "split the task" in report.error and report.attempt == 4 and not backend.prompts
+
+    _finished(temp_store, "s1", progress="## Done\nsame\n")
+    _finished(temp_store, "s2", attempt=2, continues="s1", progress="## Done\n  same \n")
+    report, backend = attempt_on("s2", "c-s3")
+    assert "No new progress" in report.error and not backend.prompts
+
+
+def test_worktree_continuation_starts_from_the_prior_branch(temp_git_repo: Path, temp_store: JobStore) -> None:
+    class Edit(ScriptedBackend):
+        async def run(self, **kw):  # type: ignore[override]
+            self.prompts.append(kw["user_prompt"])
+            ws = Path(kw["workspace_dir"])
+            if len(self.prompts) == 1:
+                (ws / "app.py").write_text("MULTIPLIER = 2.0  # attempt 1\n", encoding="utf-8")
+            else:
+                self.seen = (ws / "app.py").read_text(encoding="utf-8")
+            return _out("VERDICT: PASS\n\nSUMMARY:\nok\n")
+
+    backend = Edit([])
+    wt_root = str(temp_store.db_path.parent / "wt")
+    first = asyncio.run(run_worker_task(WorkerSpec(brief="edit", repo_path=str(temp_git_repo), mode="worktree"),
+                                        job_id="w1", store=temp_store, backend=backend, worktree_root=wt_root))
+    temp_store.create_job("w1", "worker", str(temp_git_repo), status="completed") if temp_store.get_job("w1") is None else None
+    temp_store.update_job("w1", status="completed", branch=first.worktree_branch, result_json=first.model_dump_json())
+    second = WorkerSpec(brief="", repo_path=str(temp_git_repo), mode="worktree", continue_from="w1")
+    temp_store.create_job("w2", "worker", str(temp_git_repo), status="running")
+    asyncio.run(run_worker_task(second, job_id="w2", store=temp_store, backend=backend, worktree_root=wt_root))
+    assert "attempt 1" in backend.seen
+
+
+def test_run_wrapped_up_by_the_harness_is_resumable(temp_git_repo: Path, temp_store: JobStore) -> None:
+    class WrappedUp(ScriptedBackend):
+        async def run(self, **kw):  # type: ignore[override]
+            temp_store.append_event("wk-wrap", "Near the time limit; asked the worker to write its report", kind="warning")
+            return _out("VERDICT: ISSUES\n\nSUMMARY:\nDid f1-f3 of f1-f6.\n")
+
+    spec = WorkerSpec(brief="read six files", repo_path=str(temp_git_repo))
+    report = asyncio.run(run_worker_task(spec, job_id="wk-wrap", store=temp_store, backend=WrappedUp([])))
+    assert report.resumable and report.stop_reason == "" and report.verdict == "ISSUES"

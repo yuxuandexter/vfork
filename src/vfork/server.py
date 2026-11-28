@@ -132,10 +132,12 @@ def create_server(
     def _terminal_phase(spec: WorkerSpec, report: WorkerReport) -> tuple[str, str]:
         if report.oracle_tampered:
             return "attention", f"Blocked · touched readonly {', '.join(report.oracle_tampered)}"
-        if report.stop_reason.startswith("MAX_"):
-            if report.salvaged:
-                return "attention", f"Budget hit ({report.stop_reason}) · report salvaged from work log"
-            return "attention", f"Budget hit ({report.stop_reason}) · no report"
+        if report.resumable and not (report.stop_reason.startswith("MAX_") or report.stop_reason == "TIMEOUT"):
+            return "attention", f"Wrapped up early near its limit · resumable: continue_from={report.job_id}"
+        if report.resumable:
+            what = "Timed out" if report.stop_reason == "TIMEOUT" else f"Budget hit ({report.stop_reason})"
+            how = "report salvaged" if report.salvaged else "no report"
+            return "attention", f"{what} · {how} · resumable: continue_from={report.job_id}"
         if report.readonly_changes:
             return "attention", f"Readonly run changed {len(report.readonly_changes)} file(s)"
         if report.verdict == "BLOCKED":
@@ -169,8 +171,14 @@ def create_server(
         sandbox: bool = False,
         label: str = "",
         async_run: bool = False,
+        continue_from: str | None = None,
     ) -> dict[str, Any]:
-        """Run a single isolated Gemini 4 Neon/Hydrogen worker in readonly or git-worktree mode."""
+        """Run a single isolated Gemini 4 Neon/Hydrogen worker in readonly or git-worktree mode.
+
+        continue_from=<job_id>: start a fresh worker that continues an earlier attempt which stopped at its time or
+        budget limit (report.resumable). It gets the original brief, the prior checkpoint and report, and (worktree
+        mode) the prior branch as its base; brief adds new directives. At most 3 attempts per task, and a task whose
+        checkpoint stopped moving is refused: split it instead."""
         spec = WorkerSpec(
             brief=brief,
             repo_path=repo_path,
@@ -188,6 +196,7 @@ def create_server(
             offline=offline,
             sandbox=sandbox,
             label=label,
+            continue_from=continue_from,
         )
         job_id = f"wk-{uuid.uuid4().hex[:10]}"
         title = label or brief.strip().splitlines()[0][:80]
