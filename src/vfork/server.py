@@ -268,7 +268,9 @@ def create_server(
 
         if async_run:
             return _spawn_background(job_id, _execute())
-        return await _execute()
+        result = await _execute()
+        job_store.mark_seen(job_id)  # returned straight to the caller
+        return result
 
     @server.tool()
     async def run_batch(
@@ -414,19 +416,33 @@ def create_server(
 
         if async_run:
             return _spawn_background(job_id, _execute())
-        return await _execute()
+        result = await _execute()
+        job_store.mark_seen(job_id)  # returned straight to the caller
+        return result
 
     @server.tool()
     async def job_status(
         job_id: str | None = None,
         limit: int = 20,
         cancel: bool = False,
+        resolve: str | None = None,
     ) -> dict[str, Any]:
-        """Inspect status of one job, list recent jobs, or cancel an active async job."""
+        """Inspect status of one job, list recent jobs, or cancel an active async job.
+
+        resolve="<one line>": close a failed, stopped or stuck job you have dealt with (for example "re-dispatched as
+        <id>", "moved to a tmux chain", "result accepted"). The monitoring board then stops asking the user about it.
+        A batch id closes all its workers."""
         if job_id is not None:
             rec = job_store.get_job(job_id)
             if rec is None:
                 return {"error": f"Job not found: {job_id}"}
+            if resolve:
+                closed = job_store.resolve(job_id, resolve)
+                for jid in closed:
+                    job_store.append_event(jid, f"Resolved by the session: {resolve.strip()[:200]}")
+                rec = job_store.get_job(job_id) or rec
+            elif rec.status not in {"queued", "running"}:
+                job_store.mark_seen(job_id)
             if cancel:
                 job_store.request_cancel(job_id)
                 task = active_tasks.get(job_id)
@@ -484,6 +500,8 @@ def create_server(
         rec = job_store.get_job(job_id)
         if rec is None:
             return {"error": f"Job not found: {job_id}"}
+        if rec.status not in {"queued", "running"}:
+            job_store.mark_seen(job_id)
         out: dict[str, Any] = {
             "job_id": rec.job_id,
             "kind": rec.kind,

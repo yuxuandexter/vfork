@@ -397,3 +397,28 @@ def test_stuck_run_is_not_resumable_and_needs_new_directives(temp_git_repo: Path
     again = asyncio.run(run_worker_task(WorkerSpec(brief="", repo_path=str(temp_git_repo), continue_from="st1"),
                                         job_id="st2", store=temp_store, backend=ScriptedBackend([])))
     assert again.verdict == "BLOCKED" and "got stuck" in again.error
+
+
+# ---------------------------------------------------------------- 0.115: seen / resolved, for the board
+
+def test_sync_runs_and_collect_mark_seen_and_status_can_resolve(temp_git_repo: Path, temp_store: JobStore) -> None:
+    server = create_server(store=temp_store, runner=ScriptedBackend(
+        [_out("VERDICT: ISSUES\n\nSUMMARY:\nx\n"), _out("VERDICT: PASS\n\nSUMMARY:\ny\n")]), session_id="sv")
+
+    async def go():
+        await server.call_tool("run_worker", {"brief": "a", "repo_path": str(temp_git_repo), "label": "sync"})
+        started = await server.call_tool("run_worker", {"brief": "b", "repo_path": str(temp_git_repo), "label": "bg", "async_run": True})
+        await asyncio.sleep(0.3)
+        return started
+
+    asyncio.run(go())
+    jobs = {j.label: j for j in temp_store.list_jobs(limit=10, kind="worker")}
+    assert jobs["sync"].seen_at is not None  # result went straight back to the caller
+    assert jobs["bg"].seen_at is None  # async: not seen until collected
+    asyncio.run(server.call_tool("job_collect", {"job_id": jobs["bg"].job_id}))
+    assert temp_store.get_job(jobs["bg"].job_id).seen_at is not None
+
+    asyncio.run(server.call_tool("job_status", {"job_id": jobs["sync"].job_id, "resolve": "moved to a tmux chain"}))
+    rec = temp_store.get_job(jobs["sync"].job_id)
+    assert rec.resolved_at is not None and rec.resolution == "moved to a tmux chain"
+    assert any(e["text"].startswith("Resolved by the session") for e in temp_store.read_events(rec.job_id))

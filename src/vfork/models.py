@@ -109,6 +109,9 @@ class JobRecord(BaseModel):
     session_id: str = ""
     attempt: int = 1
     continues: str | None = None
+    seen_at: float | None = None
+    resolved_at: float | None = None
+    resolution: str | None = None
 
 
 class DecisionRecord(BaseModel):

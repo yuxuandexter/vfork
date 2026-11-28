@@ -76,6 +76,9 @@ _MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("session_id", "TEXT NOT NULL DEFAULT ''"),
     ("attempt", "INTEGER NOT NULL DEFAULT 1"),
     ("continues", "TEXT"),
+    ("seen_at", "REAL"),
+    ("resolved_at", "REAL"),
+    ("resolution", "TEXT"),
 ]
 
 
@@ -137,6 +140,9 @@ class JobStore:
             session_id=(row["session_id"] or "") if "session_id" in keys else "",
             attempt=int(row["attempt"] or 1) if "attempt" in keys else 1,
             continues=row["continues"] if "continues" in keys else None,
+            seen_at=row["seen_at"] if "seen_at" in keys else None,
+            resolved_at=row["resolved_at"] if "resolved_at" in keys else None,
+            resolution=row["resolution"] if "resolution" in keys else None,
         )
 
     def create_job(
@@ -432,6 +438,30 @@ class JobStore:
                        last_event = 'Orphaned: its vfork-mcp server exited', error = 'orphaned'
                    WHERE session_id = ? AND status IN ('queued', 'running')""",
                 (now, session_id),
+            )
+        return ids
+
+    def mark_seen(self, job_id: str) -> None:
+        """Record that the orchestrating session looked at a finished job (and, for a batch, its workers)."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET seen_at = ? WHERE (job_id = ? OR parent_id = ?) AND seen_at IS NULL "
+                "AND status NOT IN ('queued', 'running')",
+                (time.time(), job_id, job_id),
+            )
+
+    def resolve(self, job_id: str, note: str) -> list[str]:
+        """Close a job the session has dealt with (re-dispatched, moved elsewhere, accepted), with a one-line note.
+        For a batch, closes its workers too. Returns the ids it closed."""
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            ids = [r["job_id"] for r in conn.execute(
+                "SELECT job_id FROM jobs WHERE (job_id = ? OR parent_id = ?) AND resolved_at IS NULL", (job_id, job_id)
+            ).fetchall()]
+            conn.execute(
+                "UPDATE jobs SET resolved_at = ?, resolution = ?, seen_at = COALESCE(seen_at, ?) "
+                "WHERE (job_id = ? OR parent_id = ?) AND resolved_at IS NULL",
+                (now, note.strip()[:300], now, job_id, job_id),
             )
         return ids
 
