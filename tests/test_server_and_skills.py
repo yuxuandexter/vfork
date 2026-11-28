@@ -634,13 +634,19 @@ def test_v0111_budgets_prompt_cache_order_offline_clamping_and_compaction(
         repo_path=str(temp_git_repo),
         label="slice-a",
     )
-    assert default_spec.max_total_tokens == 3_000_000
+    assert default_spec.max_total_tokens == 10_000_000
     assert default_spec.max_model_calls == 120
     assert default_spec.max_tool_calls == 250
     assert default_spec.compaction_threshold == 160_000
-    assert default_spec.timeout_seconds is None  # 0.114: effort ceiling when not given
+    assert default_spec.timeout_seconds is None
+    from vfork.models import estimate_cost_usd
     from vfork.worker import time_ceiling
     assert time_ceiling(default_spec) == 2700.0
+    sample_usage = UsageSummary(prompt_tokens=1_000_000, cached_tokens=800_000, output_tokens=50_000, thought_tokens=50_000)
+    assert estimate_cost_usd("gemini-4-hydrogen", sample_usage) == 1.11
+    assert estimate_cost_usd("gemini-4-neon", sample_usage) == 2.22
+    assert estimate_cost_usd("gemini-4-argon", sample_usage) == 2.96
+    assert estimate_cost_usd("gemini-4-carbon", sample_usage) == 2.96
 
     prompt_text = _build_user_prompt(default_spec, "/tmp/wt-slice-a", tmp_path / "art")
     assert prompt_text.index("COMMON HEADER") < prompt_text.index("Workspace: /tmp/wt-slice-a")

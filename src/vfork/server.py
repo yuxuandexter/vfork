@@ -183,7 +183,7 @@ def create_server(
         base_ref: str = "HEAD",
         max_model_calls: int = 120,
         max_tool_calls: int = 250,
-        max_total_tokens: int = 3_000_000,
+        max_total_tokens: int = 10_000_000,
         compaction_threshold: int = 160_000,
         timeout_seconds: float | None = None,
         offline: bool = False,

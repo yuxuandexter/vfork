@@ -238,13 +238,8 @@ CHECKPOINT_MESSAGE = (
     "checklist ([ ] todo, [x] done, [!] failed, [~] partial), what is finished (with evidence), what you have learned "
     "that matters for the report, and what remains. If this run stops early, the next attempt continues from it."
 )
-# Soft tool-call budget by task size, from finished vfork workers on 11-28 (successful high runs used 25-81 tool
-# calls, xhigh 41-67): S for a focused check, M for a typical task, L for a broad audit. A worker whose checkpoint
-# keeps moving gets up to MAX_EXTENSIONS extensions of half its initial budget, never beyond max_tool_calls.
 SIZE_BUDGET = {"S": 40, "M": 80, "L": 150}
 MAX_EXTENSIONS = 2
-# Hard time ceiling when the caller gives none. A backstop against hung runs, not a measure of the work: stuck runs
-# are caught by the progress checks, so the ceiling stays generous (Temporal: start-to-close >= longest legit run).
 EFFORT_CEILING_S = {"minimal": 1200.0, "low": 1200.0, "medium": 1800.0, "high": 2700.0, "xhigh": 3600.0}
 _FAILED_RE = re.compile(r"timed out|timeout|exit code:?\s*[1-9]|exited with code [1-9]|non-zero exit", re.I)
 
@@ -929,8 +924,6 @@ async def run_worker_task(
         return _refused_continuation(spec, jid, store, continuation, t0)
     if continuation is not None:
         spec = continuation.spec
-    # USER rule (11-28): limits must not cut work short. A requested time limit below the effort ceiling is raised to it;
-    # a longer one is kept. Measured on 11-28: half the workers given 20-30 min were cut off and had to be continued.
     requested = spec.timeout_seconds
     floor = EFFORT_CEILING_S.get(spec.effort, 2700.0)
     if requested is None or requested < floor:
