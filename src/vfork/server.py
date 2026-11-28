@@ -22,7 +22,6 @@ except ImportError:  # pragma: no cover - fallback for mcp 1.x
 from vfork.models import (
     BatchResult,
     EffortLevel,
-    ServiceTierName,
     WorkerMode,
     WorkerReport,
     WorkerSpec,
@@ -109,7 +108,6 @@ def create_server(
         mode: WorkerMode = "readonly",
         model: str = "gemini-4-neon",
         effort: EffortLevel = "high",
-        service_tier: ServiceTierName = "standard",
         verify_cmd: str | None = None,
         readonly_paths: list[str] | None = None,
         base_ref: str = "HEAD",
@@ -130,7 +128,6 @@ def create_server(
             mode=mode,
             model=model,
             effort=effort,
-            service_tier=service_tier,
             verify_cmd=verify_cmd,
             readonly_paths=list(readonly_paths or []),
             base_ref=base_ref,

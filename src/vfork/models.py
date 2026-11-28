@@ -9,7 +9,6 @@ from pydantic import BaseModel, Field
 WorkerMode = Literal["readonly", "worktree"]
 Verdict = Literal["PASS", "ISSUES", "BLOCKED"]
 EffortLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
-ServiceTierName = Literal["standard", "priority", "flex"]
 
 
 class WorkerSpec(BaseModel):
@@ -18,7 +17,6 @@ class WorkerSpec(BaseModel):
     mode: WorkerMode = "readonly"
     model: str = "gemini-4-neon"
     effort: EffortLevel = "high"
-    service_tier: ServiceTierName = "standard"
     verify_cmd: str | None = None
     readonly_paths: list[str] = Field(default_factory=list)
     base_ref: str = "HEAD"

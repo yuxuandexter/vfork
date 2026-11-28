@@ -67,17 +67,6 @@ def resolve_thinking_level(model: str, effort: EffortLevel) -> ThinkingLevel:
             return ThinkingLevel.HIGH
     return EFFORT_TO_THINKING[effort]
 
-
-def resolve_vertex_tier_headers(service_tier: str) -> dict[str, str] | None:
-    """Map service_tier to official Vertex AI HTTP headers (avoiding broken v1beta1 body enum)."""
-    tier = (service_tier or "standard").lower()
-    if tier in {"priority", "flex"}:
-        return {
-            "X-Vertex-AI-LLM-Request-Type": "shared",
-            "X-Vertex-AI-LLM-Shared-Request-Type": tier,
-        }
-    return None
-
 _ALWAYS_DISABLED_TOOLS = [
     BuiltinTools.ASK_QUESTION,
     BuiltinTools.INVOKE_SUBAGENT,
@@ -281,7 +270,6 @@ class AntigravityWorkerBackend:
             endpoint=VertexEndpoint(
                 project=resolved_project,
                 location=resolved_location,
-                http_headers=resolve_vertex_tier_headers(spec.service_tier),
                 options=GeminiModelOptions(
                     thinking_level=resolve_thinking_level(spec.model, spec.effort),
                 ),

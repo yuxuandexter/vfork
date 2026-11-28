@@ -17,7 +17,6 @@ from vfork.worker import (
     BackendOutput,
     _build_user_prompt,
     resolve_thinking_level,
-    resolve_vertex_tier_headers,
     run_worker_task,
 )
 from vfork.worktree import commit_all, create_worktree, remove_worktree
@@ -624,7 +623,7 @@ def test_job_status_cancel_and_batch_token_rollup(
     asyncio.run(_run())
 
 
-def test_v0111_budgets_prompt_cache_order_offline_clamping_compaction_and_tiers(
+def test_v0111_budgets_prompt_cache_order_offline_clamping_and_compaction(
     temp_git_repo: Path, temp_store: JobStore, tmp_path: Path
 ) -> None:
     from google.antigravity import BuiltinTools, ThinkingLevel
@@ -640,7 +639,6 @@ def test_v0111_budgets_prompt_cache_order_offline_clamping_compaction_and_tiers(
     assert default_spec.max_tool_calls == 250
     assert default_spec.compaction_threshold == 160_000
     assert default_spec.timeout_seconds == 1200.0
-    assert default_spec.service_tier == "standard"
 
     prompt_text = _build_user_prompt(default_spec, "/tmp/wt-slice-a", tmp_path / "art")
     assert prompt_text.index("COMMON HEADER") < prompt_text.index("Workspace: /tmp/wt-slice-a")
@@ -652,25 +650,13 @@ def test_v0111_budgets_prompt_cache_order_offline_clamping_compaction_and_tiers(
     assert resolve_thinking_level("gemini-4-argon", "xhigh") == ThinkingLevel.HIGH
     assert resolve_thinking_level("gemini-4-carbon", "xhigh") == ThinkingLevel.HIGH
 
-    # 3. Vertex AI official HTTP headers for service_tier (never broken body enum).
-    assert resolve_vertex_tier_headers("standard") is None
-    assert resolve_vertex_tier_headers("flex") == {
-        "X-Vertex-AI-LLM-Request-Type": "shared",
-        "X-Vertex-AI-LLM-Shared-Request-Type": "flex",
-    }
-    assert resolve_vertex_tier_headers("priority") == {
-        "X-Vertex-AI-LLM-Request-Type": "shared",
-        "X-Vertex-AI-LLM-Shared-Request-Type": "priority",
-    }
-
-    # 4. Offline disables web tools, sets compaction_config + isolated TMPDIR + GIT_TERMINAL_PROMPT.
+    # 3. Offline disables web tools, sets compaction_config + isolated TMPDIR + GIT_TERMINAL_PROMPT.
     spec = WorkerSpec(
         brief="Offline audit",
         repo_path=str(tmp_path),
         mode="readonly",
         model="gemini-4-neon",
         effort="minimal",
-        service_tier="priority",
         offline=True,
     )
     cfg = AntigravityWorkerBackend.build_config(
@@ -697,12 +683,9 @@ def test_v0111_budgets_prompt_cache_order_offline_clamping_compaction_and_tiers(
     assert text_model.endpoint is not None
     assert text_model.endpoint.options.thinking_level == ThinkingLevel.LOW
     assert text_model.endpoint.options.service_tier is None
-    assert text_model.endpoint.http_headers == {
-        "X-Vertex-AI-LLM-Request-Type": "shared",
-        "X-Vertex-AI-LLM-Shared-Request-Type": "priority",
-    }
+    assert text_model.endpoint.http_headers is None
 
-    # 5. Empty text + MAX_TOTAL_TOKENS_EXCEEDED surfaces explicit BLOCKED budget failure.
+    # 4. Empty text + MAX_TOTAL_TOKENS_EXCEEDED surfaces explicit BLOCKED budget failure.
     class BudgetExhaustedBackend:
         async def run(self, **kwargs: Any) -> BackendOutput:
             return BackendOutput(text="", stop_reason="MAX_TOTAL_TOKENS_EXCEEDED")
