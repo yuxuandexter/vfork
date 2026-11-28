@@ -1,0 +1,476 @@
+"""Tests for FastMCP server tool registration/execution and skills/prompts integrity."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from vfork.models import UsageSummary, WorkerSpec
+from vfork.server import create_server
+from vfork.store import JobStore
+from vfork.worker import BackendOutput
+from vfork.worktree import commit_all, create_worktree
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+EXPECTED_MCP_TOOLS = {
+    "run_worker",
+    "run_batch",
+    "job_status",
+    "job_collect",
+    "apply_worktree",
+}
+
+REQUIRED_SKILLS = [
+    "skills/poteto-mode/SKILL.md",
+    "skills/arena/SKILL.md",
+    "skills/swarm/SKILL.md",
+    "skills/interrogate/SKILL.md",
+    "skills/principle-oracle-isolation/SKILL.md",
+]
+
+
+class MockWorkerBackend:
+    """Fast deterministic WorkerBackend for MCP server tests (zero network/API calls)."""
+
+    def __init__(self, delay_seconds: float = 0.0) -> None:
+        self.delay_seconds = delay_seconds
+        self.calls: list[dict[str, Any]] = []
+
+    async def run(
+        self,
+        *,
+        spec: WorkerSpec,
+        workspace_dir: str,
+        system_prompt: str,
+        user_prompt: str,
+        readonly_paths: Sequence[str],
+        project: str | None,
+        location: str,
+    ) -> BackendOutput:
+        if self.delay_seconds > 0:
+            await asyncio.sleep(self.delay_seconds)
+        self.calls.append(
+            {
+                "brief": spec.brief,
+                "label": spec.label,
+                "mode": spec.mode,
+                "model": spec.model,
+                "effort": spec.effort,
+                "workspace_dir": workspace_dir,
+            }
+        )
+        return BackendOutput(
+            text=(
+                "VERDICT: PASS\n\n"
+                f"SUMMARY:\nMock completed: {spec.brief}\n\n"
+                f"EVIDENCE:\n- workspace: {workspace_dir}\n"
+            ),
+            usage=UsageSummary(
+                prompt_tokens=60,
+                cached_tokens=40,
+                output_tokens=20,
+                total_tokens=80,
+                cache_hit_ratio=0.6667,
+            ),
+            stop_reason="end_turn",
+        )
+
+
+def _decode_tool_result(raw: Any) -> Any:
+    """Decode FastMCP / MCPServer call_tool output across mcp SDK versions."""
+    structured = None
+    content = raw
+    if isinstance(raw, tuple) and len(raw) == 2:
+        content, structured = raw
+    elif hasattr(raw, "structuredContent") or hasattr(raw, "content"):
+        structured = getattr(raw, "structuredContent", None)
+        content = getattr(raw, "content", raw)
+
+    if isinstance(content, list):
+        texts = [getattr(block, "text", None) for block in content]
+        texts = [t for t in texts if isinstance(t, str)]
+        if texts:
+            joined = "\n".join(texts).strip()
+            try:
+                return json.loads(joined)
+            except json.JSONDecodeError:
+                if structured is not None:
+                    return structured
+                return joined
+
+    if structured is not None:
+        if isinstance(structured, dict) and set(structured.keys()) == {"result"}:
+            return structured["result"]
+        return structured
+
+    if isinstance(content, str):
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            return content
+    return content
+
+
+async def _call_tool(server: Any, name: str, arguments: dict[str, Any]) -> Any:
+    raw = await server.call_tool(name, arguments)
+    return _decode_tool_result(raw)
+
+
+def _parse_yaml_frontmatter(path: Path) -> dict[str, Any]:
+    """Parse YAML frontmatter from a SKILL.md file (uses PyYAML if available, else stdlib)."""
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert lines and lines[0].strip() == "---", f"{path} missing opening --- frontmatter delimiter"
+
+    closing_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            closing_idx = idx
+            break
+    assert closing_idx is not None, f"{path} missing closing --- frontmatter delimiter"
+
+    fm_text = "\n".join(lines[1:closing_idx])
+    try:
+        import yaml  # type: ignore[import-not-found]
+
+        parsed = yaml.safe_load(fm_text)
+        assert isinstance(parsed, dict), f"{path} frontmatter did not parse to a mapping"
+        return parsed
+    except ModuleNotFoundError:
+        pass
+
+    data: dict[str, Any] = {}
+    fm_lines = fm_text.splitlines()
+    i = 0
+    while i < len(fm_lines):
+        raw_line = fm_lines[i]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        match = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", raw_line)
+        assert match is not None, f"Invalid frontmatter line in {path}: {raw_line!r}"
+        key, val = match.group(1), match.group(2).strip()
+        if val in (">", "|", ">-", "|-"):
+            block_lines: list[str] = []
+            i += 1
+            while i < len(fm_lines):
+                nxt = fm_lines[i]
+                if nxt.startswith((" ", "\t")) or not nxt.strip():
+                    block_lines.append(nxt.strip())
+                    i += 1
+                else:
+                    break
+            joiner = "\n" if val.startswith("|") else " "
+            data[key] = joiner.join(line for line in block_lines if line).strip()
+            continue
+        if val == "":
+            items: list[str] = []
+            i += 1
+            while i < len(fm_lines) and fm_lines[i].startswith((" ", "\t")):
+                item_line = fm_lines[i].strip()
+                if item_line.startswith("- "):
+                    items.append(item_line[2:].strip().strip("'\""))
+                i += 1
+            data[key] = items if items else ""
+            continue
+        if (val.startswith('"') and val.endswith('"')) or (
+            val.startswith("'") and val.endswith("'")
+        ):
+            val = val[1:-1]
+        data[key] = val
+        i += 1
+    return data
+
+
+def _extract_poteto_playbooks(skill_text: str) -> list[str]:
+    """Extract all playbooks referenced directly or listed under '## Playbooks' in kebab case."""
+    found: set[str] = set(re.findall(r"playbooks/([A-Za-z0-9._-]+\.md)", skill_text))
+
+    section_match = re.search(
+        r"(?ms)^##\s+Playbooks\s*\n(.*?)(?:^##\s+|\Z)",
+        skill_text,
+    )
+    if section_match:
+        paragraphs = [
+            p.strip()
+            for p in re.split(r"\n\s*\n", section_match.group(1).strip())
+            if p.strip()
+        ]
+        # The comma-separated playbook title list is the non-instructional paragraph.
+        for para in paragraphs:
+            if "playbooks/" not in para and "," in para:
+                for raw_title in para.rstrip(".").split(","):
+                    title = raw_title.strip()
+                    if title:
+                        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+                        if slug:
+                            found.add(f"{slug}.md")
+    return sorted(found)
+
+
+def test_create_server_registers_exact_five_tools(temp_store: JobStore) -> None:
+    backend = MockWorkerBackend()
+    server = create_server(store=temp_store, runner=backend)
+    tools = asyncio.run(server.list_tools())
+    assert {t.name for t in tools} == EXPECTED_MCP_TOOLS
+
+
+def test_server_run_worker_sync_and_async_lifecycle(
+    temp_git_repo: Path, temp_store: JobStore
+) -> None:
+    async def _run() -> None:
+        backend = MockWorkerBackend(delay_seconds=0.04)
+        server = create_server(store=temp_store, runner=backend)
+
+        # 1. Sync run_worker execution.
+        sync_result = await _call_tool(
+            server,
+            "run_worker",
+            {
+                "brief": "Inspect app.py synchronously",
+                "repo_path": str(temp_git_repo),
+                "mode": "readonly",
+                "label": "sync-scout",
+                "async_run": False,
+            },
+        )
+        assert len(backend.calls) == 1
+        assert sync_result["verdict"] == "PASS"
+        assert "Inspect app.py synchronously" in sync_result["summary"]
+
+        # 2. Async run_worker -> job_status -> job_collect lifecycle.
+        launch = await _call_tool(
+            server,
+            "run_worker",
+            {
+                "brief": "Inspect app.py asynchronously",
+                "repo_path": str(temp_git_repo),
+                "mode": "readonly",
+                "label": "async-scout",
+                "async_run": True,
+            },
+        )
+        job_id = launch["job_id"]
+        assert job_id
+        assert launch["status"] == "running"
+
+        status_resp: dict[str, Any] = {}
+        for _ in range(100):
+            status_resp = await _call_tool(server, "job_status", {"job_id": job_id})
+            if status_resp.get("status") in {"completed", "failed", "cancelled"}:
+                break
+            await asyncio.sleep(0.02)
+
+        assert status_resp["status"] == "completed"
+        assert status_resp["has_result"] is True
+
+        collected = await _call_tool(
+            server,
+            "job_collect",
+            {"job_id": job_id, "wait": True},
+        )
+        assert len(backend.calls) == 2
+        assert collected["status"] == "completed"
+        assert collected["result"]["verdict"] == "PASS"
+        assert "Inspect app.py asynchronously" in collected["result"]["summary"]
+
+    asyncio.run(_run())
+
+
+def test_server_run_batch(temp_git_repo: Path, temp_store: JobStore) -> None:
+    async def _run() -> None:
+        backend = MockWorkerBackend()
+        server = create_server(store=temp_store, runner=backend)
+
+        batch_result = await _call_tool(
+            server,
+            "run_batch",
+            {
+                "workers": [
+                    {
+                        "brief": "Batch worker task 0",
+                        "repo_path": str(temp_git_repo),
+                        "mode": "readonly",
+                        "label": "w0",
+                    },
+                    {
+                        "brief": "Batch worker task 1",
+                        "repo_path": str(temp_git_repo),
+                        "mode": "readonly",
+                        "label": "w1",
+                    },
+                ],
+                "max_concurrency": 2,
+                "async_run": False,
+            },
+        )
+        assert len(backend.calls) == 2
+        assert batch_result["total"] == 2
+        assert batch_result["passed"] == 2
+        assert batch_result["blocked"] == 0
+        assert len(batch_result["reports"]) == 2
+        summaries = [r["summary"] for r in batch_result["reports"]]
+        assert any("Batch worker task 0" in s for s in summaries)
+        assert any("Batch worker task 1" in s for s in summaries)
+
+    asyncio.run(_run())
+
+
+def test_server_run_batch_twelve_way_parallel_worktrees_and_dynamic_effort(
+    temp_git_repo: Path, temp_store: JobStore
+) -> None:
+    async def _run() -> None:
+        backend = MockWorkerBackend(delay_seconds=0.02)
+        server = create_server(store=temp_store, runner=backend)
+        efforts = ["xhigh", "high", "medium"]
+        workers = [
+            {
+                "brief": f"Disjoint slice {i}",
+                "repo_path": str(temp_git_repo),
+                "mode": "worktree",
+                "model": "gemini-4-neon" if i % 3 != 2 else "gemini-4-hydrogen",
+                "effort": efforts[i % 3],
+                "label": f"slice-{i}",
+            }
+            for i in range(12)
+        ]
+        batch_result = await _call_tool(
+            server,
+            "run_batch",
+            {"workers": workers, "max_concurrency": 12, "async_run": False},
+        )
+        assert len(backend.calls) == 12
+        assert batch_result["total"] == 12
+        assert batch_result["passed"] == 12
+        assert batch_result["blocked"] == 0
+        seen_efforts = {c["effort"] for c in backend.calls}
+        assert seen_efforts == {"xhigh", "high", "medium"}
+        branches = [r["worktree_branch"] for r in batch_result["reports"]]
+        assert len(set(branches)) == 12
+        for r in batch_result["reports"]:
+            await _call_tool(
+                server,
+                "apply_worktree",
+                {
+                    "repo_path": str(temp_git_repo),
+                    "branch": r["worktree_branch"],
+                    "action": "cleanup",
+                    "worktree_path": r["worktree_path"],
+                },
+            )
+
+    asyncio.run(_run())
+
+
+def test_server_apply_worktree_patch_cherry_pick_and_cleanup(
+    temp_git_repo: Path, temp_store: JobStore, tmp_path: Path
+) -> None:
+    branch = "exp/mcp-apply"
+    handle = create_worktree(
+        str(temp_git_repo),
+        branch,
+        base_ref="HEAD",
+        worktree_root=str(tmp_path / "wt"),
+    )
+    wt_dir = Path(handle.path)
+    app_file = wt_dir / "app.py"
+    app_file.write_text(
+        app_file.read_text(encoding="utf-8").replace("MULTIPLIER = 1.0", "MULTIPLIER = 7.25"),
+        encoding="utf-8",
+    )
+    commit_all(str(wt_dir), "feat: mcp apply_worktree test")
+
+    async def _run() -> None:
+        backend = MockWorkerBackend()
+        server = create_server(store=temp_store, runner=backend)
+
+        patch_res = await _call_tool(
+            server,
+            "apply_worktree",
+            {
+                "repo_path": str(temp_git_repo),
+                "branch": branch,
+                "action": "patch",
+                "worktree_path": str(wt_dir),
+            },
+        )
+        assert patch_res["action"] == "patch"
+        assert "+MULTIPLIER = 7.25" in patch_res["patch"]
+
+        cp_res = await _call_tool(
+            server,
+            "apply_worktree",
+            {
+                "repo_path": str(temp_git_repo),
+                "branch": branch,
+                "action": "cherry_pick",
+                "worktree_path": str(wt_dir),
+            },
+        )
+        assert cp_res["action"] == "cherry_pick"
+        assert len(cp_res["applied_commits"]) == 1
+        assert "MULTIPLIER = 7.25" in (temp_git_repo / "app.py").read_text(encoding="utf-8")
+
+        cleanup_res = await _call_tool(
+            server,
+            "apply_worktree",
+            {
+                "repo_path": str(temp_git_repo),
+                "branch": branch,
+                "action": "cleanup",
+                "worktree_path": str(wt_dir),
+            },
+        )
+        assert cleanup_res["action"] == "cleanup"
+        assert not wt_dir.exists()
+
+    asyncio.run(_run())
+
+
+def test_skills_exist_and_have_valid_frontmatter() -> None:
+    for rel_path in REQUIRED_SKILLS:
+        skill_path = REPO_ROOT / rel_path
+        assert skill_path.is_file(), f"Missing required skill file: {rel_path}"
+        fm = _parse_yaml_frontmatter(skill_path)
+        assert isinstance(fm.get("name"), str) and fm["name"].strip(), (
+            f"Skill {rel_path} missing non-empty frontmatter 'name'"
+        )
+        assert isinstance(fm.get("description"), str) and fm["description"].strip(), (
+            f"Skill {rel_path} missing non-empty frontmatter 'description'"
+        )
+
+
+def test_poteto_mode_playbooks_all_exist() -> None:
+    poteto_skill = REPO_ROOT / "skills" / "poteto-mode" / "SKILL.md"
+    assert poteto_skill.is_file()
+    content = poteto_skill.read_text(encoding="utf-8")
+
+    referenced = _extract_poteto_playbooks(content)
+    assert len(referenced) >= 1, (
+        "Expected skills/poteto-mode/SKILL.md to list at least one playbook"
+    )
+
+    playbooks_dir = REPO_ROOT / "skills" / "poteto-mode" / "playbooks"
+    assert playbooks_dir.is_dir(), "Missing skills/poteto-mode/playbooks/ directory"
+
+    missing = [pb for pb in referenced if not (playbooks_dir / pb).is_file()]
+    assert not missing, f"Listed playbooks missing on disk: {missing}"
+
+    for pb in referenced:
+        pb_text = (playbooks_dir / pb).read_text(encoding="utf-8").strip()
+        assert pb_text, f"Playbook {pb} is empty"
+
+
+def test_worker_base_prompt_exists_and_has_no_deepseek() -> None:
+    prompt_path = REPO_ROOT / "prompts" / "worker_base.md"
+    assert prompt_path.is_file(), "Missing prompts/worker_base.md"
+    content = prompt_path.read_text(encoding="utf-8")
+    assert content.strip(), "prompts/worker_base.md must not be empty"
+    assert "DeepSeek" not in content
+    assert "deepseek" not in content.lower()

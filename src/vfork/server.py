@@ -1,0 +1,311 @@
+"""MCP server exposing the 5 vfork tools over stdio or streamable-http."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import inspect
+import json
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+
+    _MCP_V2 = True
+except ImportError:  # pragma: no cover - fallback for mcp 1.x
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+
+    _MCP_V2 = False
+
+from vfork.models import (
+    BatchResult,
+    EffortLevel,
+    WorkerMode,
+    WorkerReport,
+    WorkerSpec,
+)
+from vfork.store import JobStore
+from vfork.worker import WorkerBackend, run_worker_task
+from vfork.worktree import apply_worktree_changes
+
+
+async def _invoke_runner(
+    runner: Callable[..., Awaitable[WorkerReport]],
+    spec: WorkerSpec,
+    **kwargs: Any,
+) -> WorkerReport:
+    sig = inspect.signature(runner)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    filtered = kwargs if has_var_kw else {k: v for k, v in kwargs.items() if k in params}
+    return await runner(spec, **filtered)
+
+
+def create_server(
+    default_project: str | None = None,
+    default_location: str = "global",
+    store: JobStore | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> Any:
+    job_store = store or JobStore()
+    active_tasks: dict[str, asyncio.Task[Any]] = {}
+    server = _MCPServer("vfork")
+
+    backend: WorkerBackend | None = runner if (runner is not None and hasattr(runner, "run")) else None
+    custom_fn: Callable[..., Awaitable[WorkerReport]] | None = (
+        runner if (runner is not None and backend is None and callable(runner)) else None
+    )
+
+    async def _run_one(spec: WorkerSpec, *, job_id: str, branch_name: str | None = None) -> WorkerReport:
+        if custom_fn is not None:
+            return await _invoke_runner(
+                custom_fn,
+                spec,
+                job_id=job_id,
+                branch_name=branch_name,
+                store=job_store,
+                project=default_project,
+                location=default_location,
+            )
+        return await run_worker_task(
+            spec,
+            job_id=job_id,
+            branch_name=branch_name,
+            store=job_store,
+            project=default_project,
+            location=default_location,
+            backend=backend,
+        )
+
+    def _spawn_background(job_id: str, coro: Awaitable[Any]) -> dict[str, str]:
+        task = asyncio.create_task(coro, name=f"vfork-{job_id}")
+        active_tasks[job_id] = task
+        task.add_done_callback(lambda _t, jid=job_id: active_tasks.pop(jid, None))
+        return {"job_id": job_id, "status": "running"}
+
+    @server.tool()
+    async def run_worker(
+        brief: str,
+        repo_path: str,
+        mode: WorkerMode = "readonly",
+        model: str = "gemini-4-neon",
+        effort: EffortLevel = "high",
+        verify_cmd: str | None = None,
+        readonly_paths: list[str] | None = None,
+        base_ref: str = "HEAD",
+        max_model_calls: int = 40,
+        max_tool_calls: int = 80,
+        max_total_tokens: int = 400_000,
+        timeout_seconds: float = 600.0,
+        label: str = "",
+        async_run: bool = False,
+    ) -> dict[str, Any]:
+        """Run a single isolated Gemini 4 Neon/Hydrogen worker in readonly or git-worktree mode."""
+        spec = WorkerSpec(
+            brief=brief,
+            repo_path=repo_path,
+            mode=mode,
+            model=model,
+            effort=effort,
+            verify_cmd=verify_cmd,
+            readonly_paths=list(readonly_paths or []),
+            base_ref=base_ref,
+            max_model_calls=max_model_calls,
+            max_tool_calls=max_tool_calls,
+            max_total_tokens=max_total_tokens,
+            timeout_seconds=timeout_seconds,
+            label=label,
+        )
+        job_id = f"wk-{uuid.uuid4().hex[:10]}"
+        job_store.create_job(job_id, "worker", repo_path, status="running", summary=label or brief[:120])
+
+        async def _execute() -> dict[str, Any]:
+            try:
+                report = await _run_one(spec, job_id=job_id)
+                branches = [report.worktree_branch] if report.worktree_branch else []
+                payload = report.model_dump()
+                job_store.update_job(
+                    job_id,
+                    status="completed",
+                    summary=f"[{report.verdict}] {report.summary[:200]}",
+                    result_json=json.dumps(payload),
+                    worktree_branches=branches,
+                    error=report.error,
+                )
+                return payload
+            except asyncio.CancelledError:
+                job_store.update_job(job_id, status="cancelled", error="Job cancelled")
+                raise
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+                job_store.update_job(job_id, status="failed", error=err)
+                raise
+
+        if async_run:
+            return _spawn_background(job_id, _execute())
+        return await _execute()
+
+    @server.tool()
+    async def run_batch(
+        workers: list[dict[str, Any]],
+        max_concurrency: int = 12,
+        async_run: bool = False,
+    ) -> dict[str, Any]:
+        """Fan out up to 12+ independent worker specs concurrently (each with its own model & effort)."""
+        if not workers:
+            raise ValueError("workers list must not be empty")
+        specs = [WorkerSpec.model_validate(item) for item in workers]
+        job_id = f"batch-{uuid.uuid4().hex[:10]}"
+        repo_path = specs[0].repo_path
+        job_store.create_job(
+            job_id,
+            "batch",
+            repo_path,
+            status="running",
+            summary=f"Batch of {len(specs)} workers",
+        )
+
+        async def _execute() -> dict[str, Any]:
+            sem = asyncio.Semaphore(max(1, max_concurrency))
+
+            async def _bounded(idx: int, spec: WorkerSpec) -> WorkerReport:
+                async with sem:
+                    sub_id = f"{job_id}-w{idx}"
+                    return await _run_one(spec, job_id=sub_id)
+
+            try:
+                reports = list(await asyncio.gather(*[_bounded(i, s) for i, s in enumerate(specs)]))
+                result = BatchResult(
+                    job_id=job_id,
+                    total=len(reports),
+                    passed=sum(1 for r in reports if r.verdict == "PASS"),
+                    issues=sum(1 for r in reports if r.verdict == "ISSUES"),
+                    blocked=sum(1 for r in reports if r.verdict == "BLOCKED"),
+                    reports=reports,
+                )
+                branches = [r.worktree_branch for r in reports if r.worktree_branch]
+                payload = result.model_dump()
+                job_store.update_job(
+                    job_id,
+                    status="completed",
+                    summary=f"Batch done: {result.passed}/{result.total} PASS, {result.issues} ISSUES, {result.blocked} BLOCKED",
+                    result_json=json.dumps(payload),
+                    worktree_branches=branches,
+                )
+                return payload
+            except asyncio.CancelledError:
+                job_store.update_job(job_id, status="cancelled", error="Job cancelled")
+                raise
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+                job_store.update_job(job_id, status="failed", error=err)
+                raise
+
+        if async_run:
+            return _spawn_background(job_id, _execute())
+        return await _execute()
+
+    @server.tool()
+    async def job_status(job_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+        """Inspect status of one job or list recent jobs from the SQLite store."""
+        if job_id is not None:
+            rec = job_store.get_job(job_id)
+            if rec is None:
+                return {"error": f"Job not found: {job_id}"}
+            data = rec.model_dump(exclude={"result_json"})
+            data["has_result"] = rec.result_json is not None
+            data["active"] = job_id in active_tasks
+            return data
+        records = job_store.list_jobs(limit=limit)
+        return {
+            "jobs": [
+                {
+                    **r.model_dump(exclude={"result_json"}),
+                    "has_result": r.result_json is not None,
+                    "active": r.job_id in active_tasks,
+                }
+                for r in records
+            ]
+        }
+
+    @server.tool()
+    async def job_collect(
+        job_id: str,
+        wait: bool = False,
+        timeout_seconds: float = 600.0,
+    ) -> dict[str, Any]:
+        """Collect the structured result of a job, optionally waiting for an async task to finish."""
+        task = active_tasks.get(job_id)
+        if wait and task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
+            except asyncio.TimeoutError:
+                return {"job_id": job_id, "status": "running", "error": f"Timed out waiting after {timeout_seconds}s"}
+            except Exception:
+                pass
+
+        rec = job_store.get_job(job_id)
+        if rec is None:
+            return {"error": f"Job not found: {job_id}"}
+        out: dict[str, Any] = {
+            "job_id": rec.job_id,
+            "kind": rec.kind,
+            "status": rec.status,
+            "summary": rec.summary,
+            "worktree_branches": rec.worktree_branches,
+            "error": rec.error,
+        }
+        if rec.result_json is not None:
+            out["result"] = json.loads(rec.result_json)
+        return out
+
+    @server.tool()
+    async def apply_worktree(
+        repo_path: str,
+        branch: str,
+        action: Literal["patch", "cherry_pick", "cleanup"] = "patch",
+        worktree_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect diff patch, cherry-pick commits onto HEAD, or clean up a worker branch/worktree."""
+        return apply_worktree_changes(
+            repo_path=repo_path,
+            branch=branch,
+            action=action,
+            worktree_path=worktree_path,
+        )
+
+    server._vfork_store = job_store
+    server._vfork_tasks = active_tasks
+    return server
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Run the vfork MCP server.")
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "streamable-http"],
+        default="stdio",
+        help="MCP transport protocol (default: stdio).",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host for streamable-http.")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port for streamable-http.")
+    parser.add_argument("--project", default=None, help="Default GCP project for Vertex AI.")
+    parser.add_argument("--location", default="global", help="Default Vertex AI location.")
+    args = parser.parse_args(argv)
+
+    server = create_server(default_project=args.project, default_location=args.location)
+    if args.transport == "streamable-http":
+        if _MCP_V2:
+            server.run(transport="streamable-http", host=args.host, port=args.port)
+        else:  # pragma: no cover - mcp 1.x fallback
+            server.settings.host = args.host
+            server.settings.port = args.port
+            server.run(transport="streamable-http")
+    else:
+        server.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
