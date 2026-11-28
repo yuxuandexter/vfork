@@ -433,3 +433,13 @@ def test_short_time_limit_is_raised_to_the_effort_ceiling(temp_git_repo: Path, t
         assert saved["timeout_seconds"] == want, (jid, saved["timeout_seconds"])
         raised = [e for e in temp_store.read_events(jid) if e["text"].startswith("Requested time limit")]
         assert bool(raised) == (jid == "wk-short")
+
+
+def test_model_call_cap_never_cuts_in_before_the_tool_budget(temp_git_repo: Path) -> None:
+    from vfork.worker import AntigravityWorkerBackend
+    low = WorkerSpec(brief="x", repo_path=str(temp_git_repo), size="L", max_model_calls=120, max_tool_calls=250)
+    cfg = AntigravityWorkerBackend.build_config(spec=low, workspace_dir=str(temp_git_repo), system_prompt="p",
+                                                readonly_paths=[], project="hao-ai-lab-trc", location="global")
+    budget = next(v for k, v in vars(cfg).items() if "budget" in k.lower() and v is not None)
+    assert budget.max_model_calls >= 300  # tool cap 250 + margin, whatever was asked
+    assert WorkerSpec(brief="x", repo_path="/r").max_model_calls == 400

@@ -506,8 +506,12 @@ class AntigravityWorkerBackend:
                 enable_sandbox=spec.sandbox,
             ),
         )
+        # The tool-call budget (size + extensions, hard cap max_tool_calls) is what paces a worker and asks it to
+        # report; the model-call cap must never cut in first (11-28: a size-L worker made 196 tool calls in 120 model
+        # calls and was hard-stopped). Keep it above the tool cap.
+        model_calls = max(spec.max_model_calls, spec.max_tool_calls + 50) if allow_tools else spec.max_model_calls
         budget = BudgetConfig(
-            max_model_calls=spec.max_model_calls,
+            max_model_calls=model_calls,
             max_tool_calls=spec.max_tool_calls,
             max_total_tokens=spec.max_total_tokens,
         )

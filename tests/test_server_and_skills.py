@@ -635,7 +635,7 @@ def test_v0111_budgets_prompt_cache_order_offline_clamping_and_compaction(
         label="slice-a",
     )
     assert default_spec.max_total_tokens == 3_000_000
-    assert default_spec.max_model_calls == 120
+    assert default_spec.max_model_calls == 400
     assert default_spec.max_tool_calls == 250
     assert default_spec.compaction_threshold == 160_000
     assert default_spec.timeout_seconds is None  # 0.114: effort ceiling when not given

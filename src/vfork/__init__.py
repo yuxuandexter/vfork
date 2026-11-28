@@ -22,7 +22,7 @@ from vfork.worker import (
     run_worker_task,
 )
 
-__version__ = "0.116.0"
+__version__ = "0.117.0"
 
 __all__ = [
     "AntigravityWorkerBackend",

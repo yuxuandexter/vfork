@@ -20,7 +20,7 @@ class WorkerSpec(BaseModel):
     verify_cmd: str | None = None
     readonly_paths: list[str] = Field(default_factory=list)
     base_ref: str = "HEAD"
-    max_model_calls: int = 120
+    max_model_calls: int = 400
     max_tool_calls: int = 250
     max_total_tokens: int = 3_000_000
     compaction_threshold: int = 160_000
