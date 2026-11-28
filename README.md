@@ -1,4 +1,4 @@
-# vfork (v0.110)
+# vfork (v0.111)
 
 `pstack` skills + a 5-tool MCP server + minimal human task-card board (`vfork-board`) routing subagents to isolated git worktrees on GCP Vertex AI (`gemini-4-neon` / `gemini-4-hydrogen`, native `google-antigravity` harness, 1P GCP credits only).
 
