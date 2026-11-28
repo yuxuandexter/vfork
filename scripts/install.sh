@@ -266,19 +266,28 @@ PY
 }
 
 configure_claude() {
-	local cmd_parts=(
-		claude mcp add
-		--transport stdio
-		-s user
-		-e "GOOGLE_CLOUD_PROJECT=${PROJECT}"
-		-e "GOOGLE_CLOUD_QUOTA_PROJECT=${PROJECT}"
-		-e "GOOGLE_CLOUD_LOCATION=${LOCATION}"
-		-e "GOOGLE_GENAI_USE_VERTEXAI=true"
-		vfork
-		--
-		"${SERVER_CMD}"
-		"${SERVER_ARGS[@]}"
-	)
+	local payload_json
+	payload_json="$(
+		VFORK_CMD="${SERVER_CMD}" \
+		VFORK_PROJECT="${PROJECT}" \
+		VFORK_LOCATION="${LOCATION}" \
+		python3 -c '
+import json, os, sys
+print(json.dumps({
+    "type": "stdio",
+    "command": os.environ["VFORK_CMD"],
+    "args": sys.argv[1:],
+    "env": {
+        "GOOGLE_CLOUD_PROJECT": os.environ["VFORK_PROJECT"],
+        "GOOGLE_CLOUD_QUOTA_PROJECT": os.environ["VFORK_PROJECT"],
+        "GOOGLE_CLOUD_LOCATION": os.environ["VFORK_LOCATION"],
+        "GOOGLE_GENAI_USE_VERTEXAI": "true",
+    },
+}))
+' "${SERVER_ARGS[@]}"
+	)"
+
+	local cmd_parts=(claude mcp add-json -s user vfork "${payload_json}")
 
 	if [ "${DRY_RUN}" -eq 1 ]; then
 		echo "[dry-run] Would run for Claude Code:"
