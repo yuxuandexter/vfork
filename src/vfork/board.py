@@ -86,13 +86,164 @@ def _card_payload(rec: JobRecord, now: float) -> dict[str, Any]:
     }
 
 
-def _snapshot(store: JobStore, repo_filter: str | None = None, limit: int = 80) -> dict[str, Any]:
+OTHER_SESSION = "other"
+CLAUDE_HOME = Path.home() / ".claude"
+_SESSION_INFO_TTL = 5.0
+_session_info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_transcript_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
+
+
+def load_sessions(store: JobStore) -> list[dict[str, Any]]:
+    """Session tabs from <db dir>/sessions.json: {"sessions": [{"id", "label", "repos": [path prefixes]}]}.
+    `repos` attributes jobs that carry no session_id (written by an older vfork-mcp) by repo path."""
+    path = store.db_path.parent / "sessions.json"
+    try:
+        items = json.loads(path.read_text(encoding="utf-8")).get("sessions") or []
+    except (OSError, json.JSONDecodeError, AttributeError):
+        items = []
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("id") or "").strip()
+        if sid:
+            out.append({
+                "id": sid,
+                "label": str(item.get("label") or sid[:8]),
+                "repos": [str(r).rstrip("/") for r in (item.get("repos") or []) if str(r).strip()],
+            })
+    return out
+
+
+def assign_session(rec: JobRecord, sessions: list[dict[str, Any]]) -> str:
+    if rec.session_id:
+        return rec.session_id
+    for s in sessions:
+        for prefix in s["repos"]:
+            if rec.repo_path == prefix or rec.repo_path.startswith(prefix + "/"):
+                return s["id"]
+    return OTHER_SESSION
+
+
+def _live_pid(session_id: str) -> int | None:
+    for entry in (CLAUDE_HOME / "sessions").glob("*.json"):
+        try:
+            data = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if data.get("sessionId") != session_id:
+            continue
+        try:
+            pid = int(data.get("pid") or entry.stem)
+        except ValueError:
+            continue
+        if Path(f"/proc/{pid}").exists():
+            return pid
+    return None
+
+
+def _assistant_text(entry: dict[str, Any]) -> str:
+    content = (entry.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+        return "\n".join(p for p in parts if p.strip()).strip()
+    return ""
+
+
+def _latest_update(session_id: str) -> dict[str, Any]:
+    """Latest main-thread assistant text and activity time from the session transcript (tail read, cached by mtime/size)."""
+    paths = list((CLAUDE_HOME / "projects").glob(f"*/{session_id}.jsonl"))
+    if not paths:
+        return {}
+    path = max(paths, key=lambda p: p.stat().st_mtime)
+    st = path.stat()
+    cached = _transcript_cache.get(str(path))
+    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        return cached[2]
+    with path.open("rb") as fh:
+        fh.seek(max(0, st.st_size - 1_048_576))
+        lines = fh.read().splitlines()
+    text, ts = "", ""
+    for raw in reversed(lines):
+        try:
+            entry = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "assistant" or entry.get("isSidechain"):
+            continue
+        text = _assistant_text(entry)
+        if text:
+            ts = str(entry.get("timestamp") or "")
+            break
+    info = {
+        "last_activity": st.st_mtime,
+        "last_message": text if len(text) <= 1800 else text[:1800].rstrip() + " …",
+        "last_message_at": ts,
+    }
+    _transcript_cache[str(path)] = (st.st_mtime, st.st_size, info)
+    return info
+
+
+def session_info(session_id: str, label: str) -> dict[str, Any]:
     now = time.time()
+    hit = _session_info_cache.get(session_id)
+    if hit and now - hit[0] < _SESSION_INFO_TTL:
+        return hit[1]
+    pid = _live_pid(session_id)
+    info = {"id": session_id, "label": label, "alive": pid is not None, "pid": pid, **_latest_update(session_id)}
+    _session_info_cache[session_id] = (now, info)
+    return info
+
+
+def _snapshot(
+    store: JobStore,
+    repo_filter: str | None = None,
+    limit: int = 200,
+    session_filter: str | None = None,
+) -> dict[str, Any]:
+    now = time.time()
+    sessions_cfg = load_sessions(store)
+    labels = {s["id"]: s["label"] for s in sessions_cfg}
     workers = store.list_jobs(limit=limit, kind="worker")
-    cards = [_card_payload(w, now) for w in workers]
+    cards = []
+    for w in workers:
+        card = _card_payload(w, now)
+        card["session"] = assign_session(w, sessions_cfg)
+        card["session_label"] = labels.get(card["session"], "Other" if card["session"] == OTHER_SESSION else card["session"][:8])
+        cards.append(card)
+
+    order = [s["id"] for s in sessions_cfg]
+    order += sorted({c["session"] for c in cards} - set(order) - {OTHER_SESSION})
+    if any(c["session"] == OTHER_SESSION for c in cards):
+        order.append(OTHER_SESSION)
+    tabs = []
+    for sid in order:
+        mine = [c for c in cards if c["session"] == sid]
+        tabs.append({
+            "id": sid,
+            "label": labels.get(sid, "Other" if sid == OTHER_SESSION else sid[:8]),
+            "running": sum(1 for c in mine if c["col"] == "running"),
+            "attention": sum(1 for c in mine if c["col"] == "attention"),
+            "total": len(mine),
+            "alive": None if sid == OTHER_SESSION else session_info(sid, labels.get(sid, sid[:8]))["alive"],
+        })
+
+    active_session = session_filter if session_filter and session_filter != "ALL" else "ALL"
+    if active_session != "ALL":
+        cards = [c for c in cards if c["session"] == active_session]
     repos = sorted({c["repo"] for c in cards if c["repo"]})
     if repo_filter and repo_filter != "ALL":
         cards = [c for c in cards if c["repo"] == repo_filter]
+
+    job_sessions: dict[str, str] = {}
+
+    def _decision_session(job_id: str) -> str:
+        if job_id not in job_sessions:
+            rec = store.get_job(job_id) if job_id else None
+            job_sessions[job_id] = assign_session(rec, sessions_cfg) if rec else OTHER_SESSION
+        return job_sessions[job_id]
 
     decisions = store.list_decisions(limit=80)
     dec_items = [
@@ -107,7 +258,8 @@ def _snapshot(store: JobStore, repo_filter: str | None = None, limit: int = 80) 
             "kind": d.kind,
         }
         for d in decisions
-        if not repo_filter or repo_filter == "ALL" or Path(d.repo_path).name == repo_filter
+        if (not repo_filter or repo_filter == "ALL" or Path(d.repo_path).name == repo_filter)
+        and (active_session == "ALL" or _decision_session(d.job_id) == active_session)
     ]
 
     counts = {
@@ -117,6 +269,9 @@ def _snapshot(store: JobStore, repo_filter: str | None = None, limit: int = 80) 
         "attention": sum(1 for c in cards if c["col"] == "attention"),
     }
     total_cost = round(sum(c["cost_usd"] for c in cards), 2)
+    info = None
+    if active_session not in {"ALL", OTHER_SESSION}:
+        info = session_info(active_session, labels.get(active_session, active_session[:8]))
     return {
         "now": now,
         "repos": repos,
@@ -124,6 +279,9 @@ def _snapshot(store: JobStore, repo_filter: str | None = None, limit: int = 80) 
         "total_cost_usd": total_cost,
         "tasks": cards,
         "decisions": dec_items,
+        "sessions": tabs,
+        "session": active_session,
+        "session_info": info,
     }
 
 
@@ -191,7 +349,8 @@ def create_board_app(store: JobStore | None = None) -> Starlette:
 
     async def api_state(request: Request) -> JSONResponse:
         repo = request.query_params.get("repo") or "ALL"
-        data = await asyncio.to_thread(_snapshot, job_store, repo)
+        session = request.query_params.get("session") or "ALL"
+        data = await asyncio.to_thread(_snapshot, job_store, repo, 200, session)
         return JSONResponse(data)
 
     async def api_task_detail(request: Request) -> JSONResponse:
@@ -227,6 +386,21 @@ def create_board_app(store: JobStore | None = None) -> Starlette:
 
     async def api_stop_all(request: Request) -> JSONResponse:
         repo = request.query_params.get("repo")
+        session = request.query_params.get("session") or "ALL"
+        if session != "ALL":
+            # Stop only this session's running jobs (optionally narrowed to one repo).
+            sessions_cfg = load_sessions(job_store)
+            ids = []
+            for j in job_store.list_jobs(limit=500, status="running"):
+                if assign_session(j, sessions_cfg) != session:
+                    continue
+                if repo and repo != "ALL" and Path(j.repo_path).name != repo:
+                    continue
+                ids.extend(await asyncio.to_thread(job_store.request_cancel, j.job_id))
+            ids = sorted(set(ids))
+            for jid in ids:
+                job_store.append_event(jid, "Stop requested from board", kind="warning", phase="attention")
+            return JSONResponse({"cancelled_ids": ids})
         repo_path: str | None = None
         if repo and repo != "ALL":
             for j in job_store.list_jobs(limit=100, status="running"):
@@ -240,16 +414,20 @@ def create_board_app(store: JobStore | None = None) -> Starlette:
 
     async def api_events(request: Request) -> StreamingResponse:
         repo = request.query_params.get("repo") or "ALL"
+        session = request.query_params.get("session") or "ALL"
 
         async def _stream():
             last_sig = ""
             while not await request.is_disconnected():
-                snap = await asyncio.to_thread(_snapshot, job_store, repo)
+                snap = await asyncio.to_thread(_snapshot, job_store, repo, 200, session)
+                info = snap.get("session_info") or {}
                 sig = json.dumps(
                     [
                         snap["counts"],
                         [(t["id"], t["col"], t["status_line"], t["updated_at"]) for t in snap["tasks"][:40]],
                         len(snap["decisions"]),
+                        [(s["id"], s["running"], s["total"], s["alive"]) for s in snap["sessions"]],
+                        [info.get("alive"), info.get("last_activity"), info.get("last_message_at")],
                     ]
                 )
                 if sig != last_sig or snap["counts"]["running"] > 0:
@@ -361,6 +539,15 @@ _BOARD_HTML = """<!DOCTYPE html>
     .step-n { width: 20px; height: 20px; border-radius: 999px; background: var(--sub); border: 1px solid var(--border); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; font-size: 11px; flex-shrink: 0; }
     pre.code { margin: 0; padding: 12px 14px; background: var(--sub); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; line-height: 1.5; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
     .diff-add { color: var(--ok); } .diff-del { color: var(--err); }
+    .stabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin: -8px 0 18px; overflow-x: auto; }
+    .stab { border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); padding: 9px 14px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; }
+    .stab:hover { color: var(--fg); }
+    .stab.active { color: var(--fg); border-bottom-color: var(--primary); }
+    .badge { font-size: 11px; font-variant-numeric: tabular-nums; padding: 1px 7px; border-radius: 999px; background: var(--sub); border: 1px solid var(--border); color: var(--muted); }
+    .badge.run { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 35%, transparent); }
+    .spanel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 20px; }
+    .sp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .sp-msg { font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; max-height: 280px; overflow-y: auto; padding: 12px 14px; background: var(--sub); border: 1px solid var(--border); border-radius: 8px; }
   </style>
 </head>
 <body>
@@ -379,6 +566,9 @@ _BOARD_HTML = """<!DOCTYPE html>
         <button id="stopAllBtn" class="btn btn-danger hidden" onclick="stopAll()">Stop running</button>
       </div>
     </header>
+
+    <nav id="sessionTabs" class="stabs"></nav>
+    <section id="sessionPanel" class="spanel hidden"></section>
 
     <main id="boardView" class="grid"></main>
 
@@ -412,8 +602,33 @@ _BOARD_HTML = """<!DOCTYPE html>
       { key: "landed",    title: "Landed",          color: "var(--muted)",   pulse: false },
       { key: "attention", title: "Needs Attention", color: "var(--err)",     pulse: false }
     ];
-    let state = { repos: [], counts: { running:0, ready:0, landed:0, attention:0 }, total_cost_usd: 0, tasks: [], decisions: [] };
+    let state = { repos: [], counts: { running:0, ready:0, landed:0, attention:0 }, total_cost_usd: 0, tasks: [], decisions: [], sessions: [], session_info: null };
     let view = "board", repo = "ALL", openId = null, es = null;
+    let session = (() => { const m = location.hash.match(/s=([^&]+)/); return m ? decodeURIComponent(m[1]) : "ALL"; })();
+    const ago = t => { const s = Math.max(0, Math.round(Date.now()/1000 - t)); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.floor(s/60)} min ago` : `${Math.floor(s/3600)} h ${Math.floor((s%3600)/60)} min ago`; };
+    const q = () => `repo=${encodeURIComponent(repo)}&session=${encodeURIComponent(session)}`;
+
+    function renderSessions() {
+      const tabs = [{ id: "ALL", label: "All sessions", running: state.sessions.reduce((a,s)=>a+s.running,0), total: state.sessions.reduce((a,s)=>a+s.total,0), alive: null }, ...(state.sessions || [])];
+      document.getElementById("sessionTabs").innerHTML = tabs.map(s => {
+        const dot = s.alive === null ? "" : `<span class="dot" style="background:${s.alive ? "var(--ok)" : "var(--muted)"}"></span>`;
+        const badge = `<span class="badge ${s.running ? "run" : ""}">${s.running ? s.running + " running · " : ""}${s.total}</span>`;
+        return `<button class="stab ${s.id === session ? "active" : ""}" onclick="setSession('${esc(s.id)}')">${dot}${esc(s.label)}${badge}</button>`;
+      }).join("");
+      const panel = document.getElementById("sessionPanel");
+      const info = state.session_info;
+      if (!info) { panel.classList.add("hidden"); panel.innerHTML = ""; return; }
+      panel.classList.remove("hidden");
+      const live = info.alive ? `<span class="c-ok">live · pid ${esc(info.pid)}</span>` : `<span class="c-muted">not running</span>`;
+      const act = info.last_activity ? ` · last activity ${ago(info.last_activity)}` : "";
+      const at = info.last_message_at ? new Date(info.last_message_at).toLocaleString() : "";
+      panel.innerHTML = `
+        <div class="sp-head"><span class="dot ${info.alive ? "pulse" : ""}" style="background:${info.alive ? "var(--ok)" : "var(--muted)"}"></span>
+          <span style="font-weight:600">${esc(info.label)}</span>
+          <span class="summary">${live}${act} · <span class="mono">${esc(String(info.id).slice(0, 8))}</span></span></div>
+        <div class="sec-lbl">Latest update from the session${at ? " · " + esc(at) : ""}</div>
+        <div class="sp-msg">${info.last_message ? esc(info.last_message) : `<span class="c-muted">No assistant message found.</span>`}</div>`;
+    }
 
     const esc = s => String(s || "").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
     const fmtSec = s => s < 60 ? `${s}s` : `${Math.floor(s/60)}m ${s%60}s`;
@@ -423,6 +638,7 @@ _BOARD_HTML = """<!DOCTYPE html>
       document.getElementById("tabLog").classList.toggle("active", view === "log");
       document.getElementById("boardView").classList.toggle("hidden", view !== "board");
       document.getElementById("logView").classList.toggle("hidden", view !== "log");
+      renderSessions();
 
       const sel = document.getElementById("repoSelect");
       const opts = ["ALL", ...state.repos];
@@ -498,18 +714,20 @@ _BOARD_HTML = """<!DOCTYPE html>
     function closeDrawer() { openId = null; document.getElementById("backdrop").classList.add("hidden"); document.getElementById("drawer").classList.add("hidden"); }
     async function cancelTask(id) { await fetch(`/api/task/${encodeURIComponent(id)}/cancel`, { method: "POST" }); await refresh(); if (openId === id) openTask(id); }
     async function cleanupTask(id) { await fetch(`/api/task/${encodeURIComponent(id)}/cleanup`, { method: "POST" }); await refresh(); if (openId === id) openTask(id); }
-    async function stopAll() { await fetch(`/api/stop-all?repo=${encodeURIComponent(repo)}`, { method: "POST" }); await refresh(); }
+    async function stopAll() { await fetch(`/api/stop-all?${q()}`, { method: "POST" }); await refresh(); }
     function setView(v) { view = v; render(); }
     function setRepo(r) { repo = r; connect(); }
-    async function refresh() { const r = await fetch(`/api/state?repo=${encodeURIComponent(repo)}`); state = await r.json(); render(); }
+    function setSession(s) { session = s; repo = "ALL"; history.replaceState(null, "", s === "ALL" ? location.pathname : `#s=${encodeURIComponent(s)}`); connect(); }
+    async function refresh() { const r = await fetch(`/api/state?${q()}`); state = await r.json(); render(); }
 
     function connect() {
       if (es) es.close();
       refresh();
-      es = new EventSource(`/api/events?repo=${encodeURIComponent(repo)}`);
+      es = new EventSource(`/api/events?${q()}`);
       es.onmessage = e => { state = JSON.parse(e.data); render(); };
     }
     connect();
+    setInterval(renderSessions, 30000);
   </script>
 </body>
 </html>

@@ -69,6 +69,7 @@ _MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("tokens_total", "INTEGER NOT NULL DEFAULT 0"),
     ("cache_hit_ratio", "REAL NOT NULL DEFAULT 0.0"),
     ("cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("session_id", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -98,6 +99,7 @@ class JobStore:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl};")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_parent_id ON jobs(parent_id);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_branch ON jobs(branch);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_session_id ON jobs(session_id);")
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> JobRecord:
@@ -126,6 +128,7 @@ class JobStore:
             tokens_total=int(row["tokens_total"] or 0) if "tokens_total" in keys else 0,
             cache_hit_ratio=float(row["cache_hit_ratio"] or 0.0) if "cache_hit_ratio" in keys else 0.0,
             cost_usd=float(row["cost_usd"] or 0.0) if "cost_usd" in keys else 0.0,
+            session_id=(row["session_id"] or "") if "session_id" in keys else "",
         )
 
     def create_job(
@@ -145,6 +148,7 @@ class JobStore:
         branch: str | None = None,
         phase: str = "",
         last_event: str = "",
+        session_id: str = "",
     ) -> JobRecord:
         now = time.time()
         branches = list(worktree_branches or [])
@@ -155,8 +159,8 @@ class JobStore:
                     job_id, kind, status, created_at, updated_at,
                     repo_path, summary, result_json, worktree_branches, error,
                     parent_id, label, model, effort, mode, branch, phase, last_event,
-                    cancel_requested, tokens_total, cache_hit_ratio, cost_usd
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0.0, 0.0)
+                    cancel_requested, tokens_total, cache_hit_ratio, cost_usd, session_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0.0, 0.0, ?)
                 """,
                 (
                     job_id,
@@ -175,6 +179,7 @@ class JobStore:
                     branch,
                     phase,
                     last_event,
+                    session_id,
                 ),
             )
         return JobRecord(
@@ -194,6 +199,7 @@ class JobStore:
             branch=branch,
             phase=phase,
             last_event=last_event,
+            session_id=session_id,
         )
 
     def update_job(

@@ -1,7 +1,7 @@
 ---
 name: swarm
 description: "Fan out N parallel workers via vfork run_batch, drain them, and return one consolidated report. Use for /swarm, 'swarm this', or parallel coverage, races, gauntlets, and exploration."
-disable-model-invocation: true
+disable-model-invocation: false
 ---
 
 # Swarm

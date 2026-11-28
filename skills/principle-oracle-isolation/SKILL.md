@@ -1,7 +1,7 @@
 ---
 name: principle-oracle-isolation
 description: "Apply whenever a worker runs against tests, benchmarks, or specs. Keep verification oracles immutable and mechanically checked; never edit, relax, skip, or mock them to pass."
-disable-model-invocation: true
+disable-model-invocation: false
 ---
 
 # Oracle Isolation

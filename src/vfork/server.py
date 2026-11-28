@@ -6,8 +6,10 @@ import argparse
 import asyncio
 import inspect
 import json
+import os
 import uuid
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, Literal
 
 try:
@@ -44,13 +46,40 @@ async def _invoke_runner(
     return await runner(spec, **filtered)
 
 
+def detect_session_id(max_depth: int = 6) -> str:
+    """Claude Code session that owns this server: $VFORK_SESSION_ID, else the nearest ancestor process that has a
+    ~/.claude/sessions/<pid>.json registry file (Claude Code starts stdio MCP servers as its own children)."""
+    explicit = os.environ.get("VFORK_SESSION_ID", "").strip()
+    if explicit:
+        return explicit
+    registry = Path.home() / ".claude" / "sessions"
+    pid = os.getppid()
+    for _ in range(max_depth):
+        if pid <= 1:
+            break
+        entry = registry / f"{pid}.json"
+        if entry.is_file():
+            try:
+                return str(json.loads(entry.read_text(encoding="utf-8")).get("sessionId") or "")
+            except (OSError, json.JSONDecodeError):
+                return ""
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return ""
+
+
 def create_server(
     default_project: str | None = None,
     default_location: str = "global",
     store: JobStore | None = None,
     runner: Callable[..., Any] | None = None,
+    session_id: str | None = None,
 ) -> Any:
     job_store = store or JobStore()
+    owner_session = detect_session_id() if session_id is None else session_id
     active_tasks: dict[str, asyncio.Task[Any]] = {}
     server = _MCPServer("vfork")
 
@@ -111,10 +140,10 @@ def create_server(
         verify_cmd: str | None = None,
         readonly_paths: list[str] | None = None,
         base_ref: str = "HEAD",
-        max_model_calls: int = 40,
-        max_tool_calls: int = 80,
-        max_total_tokens: int = 400_000,
-        timeout_seconds: float = 600.0,
+        max_model_calls: int = 100,
+        max_tool_calls: int = 200,
+        max_total_tokens: int = 2_000_000,
+        timeout_seconds: float = 1200.0,
         sandbox: bool = False,
         label: str = "",
         async_run: bool = False,
@@ -150,6 +179,7 @@ def create_server(
             mode=mode,
             phase="running",
             last_event="Starting worker...",
+            session_id=owner_session,
         )
 
         async def _execute() -> dict[str, Any]:
@@ -218,6 +248,7 @@ def create_server(
             label=f"Wave ({len(specs)} tasks)",
             phase="running",
             last_event=f"Running {len(specs)} workers...",
+            session_id=owner_session,
         )
 
         async def _execute() -> dict[str, Any]:
@@ -239,6 +270,7 @@ def create_server(
                     mode=spec.mode,
                     phase="running",
                     last_event="Queued in batch...",
+                    session_id=owner_session,
                 )
                 async with sem:
                     job_store.update_job(sub_id, last_event="Starting worker...")

@@ -177,3 +177,100 @@ def test_board_cross_process_cancel_and_stop_all(temp_git_repo: Path, temp_store
     assert res2.status_code == 200
     assert temp_store.is_cancel_requested("wk-running-2") is True
     assert client.get("/api/state").json()["counts"]["running"] == 0
+
+
+def test_session_tabs_tag_jobs_by_owner_session_and_fall_back_to_repo(
+    temp_git_repo: Path, temp_store: JobStore, tmp_path: Path, monkeypatch
+) -> None:
+    import json as _json
+
+    import vfork.board as board_mod
+
+    # Isolate the Claude registry/transcript lookups from the real home directory.
+    claude_home = tmp_path / "claude-home"
+    (claude_home / "sessions").mkdir(parents=True)
+    (claude_home / "projects" / "-proj").mkdir(parents=True)
+    monkeypatch.setattr(board_mod, "CLAUDE_HOME", claude_home)
+    board_mod._session_info_cache.clear()
+    transcript = claude_home / "projects" / "-proj" / "sess-A.jsonl"
+    transcript.write_text(
+        "\n".join(
+            _json.dumps(e)
+            for e in [
+                {"type": "assistant", "timestamp": "2026-11-28T01:00:00Z", "message": {"content": [{"type": "text", "text": "old note"}]}},
+                {"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "sub-agent chatter"}]}},
+                {"type": "assistant", "timestamp": "2026-11-28T02:00:00Z", "message": {"content": [{"type": "text", "text": "Round-1 scoring done"}, {"type": "tool_use", "name": "Bash"}]}},
+                {"type": "user", "message": {"content": "ok"}},
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Session A is live: a registry entry whose pid exists (this test process).
+    import os as _os
+
+    (claude_home / "sessions" / f"{_os.getpid()}.json").write_text(
+        _json.dumps({"pid": _os.getpid(), "sessionId": "sess-A"}), encoding="utf-8"
+    )
+    (temp_store.db_path.parent / "sessions.json").write_text(
+        _json.dumps(
+            {
+                "sessions": [
+                    {"id": "sess-A", "label": "Formal research", "repos": []},
+                    {"id": "sess-B", "label": "AFD-DCP", "repos": [str(temp_git_repo)]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tagged = create_server(store=temp_store, runner=EditingBackend(), session_id="sess-A")
+    untagged = create_server(store=temp_store, runner=EditingBackend(), session_id="")
+
+    async def _run() -> None:
+        await tagged.call_tool("run_worker", {"brief": "A audit", "repo_path": str(temp_git_repo), "label": "A audit"})
+        await untagged.call_tool("run_worker", {"brief": "B audit", "repo_path": str(temp_git_repo), "label": "B audit"})
+
+    asyncio.run(_run())
+    rows = {j.label: j.session_id for j in temp_store.list_jobs(limit=10, kind="worker")}
+    assert rows == {"A audit": "sess-A", "B audit": ""}
+
+    client = TestClient(create_board_app(temp_store))
+    assert 'id="sessionTabs"' in client.get("/").text
+
+    snap = client.get("/api/state").json()
+    tabs = {s["id"]: s for s in snap["sessions"]}
+    assert [s["id"] for s in snap["sessions"]] == ["sess-A", "sess-B"]
+    assert tabs["sess-A"]["total"] == 1 and tabs["sess-A"]["alive"] is True
+    assert tabs["sess-B"]["total"] == 1 and tabs["sess-B"]["alive"] is False
+    assert snap["session_info"] is None and len(snap["tasks"]) == 2
+
+    a = client.get("/api/state", params={"session": "sess-A"}).json()
+    assert [t["title"] for t in a["tasks"]] == ["A audit"]
+    assert a["session_info"]["label"] == "Formal research"
+    assert a["session_info"]["alive"] is True
+    assert a["session_info"]["last_message"] == "Round-1 scoring done"
+    assert a["session_info"]["last_message_at"] == "2026-11-28T02:00:00Z"
+
+    # The untagged job is attributed to sess-B through its repo prefix.
+    b = client.get("/api/state", params={"session": "sess-B"}).json()
+    assert [t["title"] for t in b["tasks"]] == ["B audit"]
+    assert b["tasks"][0]["session_label"] == "AFD-DCP"
+
+
+def test_detect_session_id_prefers_env_then_parent_registry(monkeypatch, tmp_path: Path) -> None:
+    import json as _json
+    import os as _os
+
+    import vfork.server as server_mod
+
+    monkeypatch.setenv("VFORK_SESSION_ID", "from-env")
+    assert server_mod.detect_session_id() == "from-env"
+
+    monkeypatch.delenv("VFORK_SESSION_ID")
+    monkeypatch.setattr(server_mod.Path, "home", classmethod(lambda cls: tmp_path))
+    (tmp_path / ".claude" / "sessions").mkdir(parents=True)
+    (tmp_path / ".claude" / "sessions" / f"{_os.getppid()}.json").write_text(
+        _json.dumps({"pid": _os.getppid(), "sessionId": "from-parent"}), encoding="utf-8"
+    )
+    assert server_mod.detect_session_id() == "from-parent"

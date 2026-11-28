@@ -1,7 +1,7 @@
 ---
 name: poteto-mode
 description: Concise engineering workflow for verified code, deliberate Neon MCP workers, unslopped prose, and minimal diffs. Use for poteto, /poteto-mode, or requests to work in this style.
-disable-model-invocation: true
+disable-model-invocation: false
 ---
 
 # Poteto mode

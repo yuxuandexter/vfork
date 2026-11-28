@@ -20,10 +20,10 @@ class WorkerSpec(BaseModel):
     verify_cmd: str | None = None
     readonly_paths: list[str] = Field(default_factory=list)
     base_ref: str = "HEAD"
-    max_model_calls: int = 40
-    max_tool_calls: int = 80
-    max_total_tokens: int = 400_000
-    timeout_seconds: float = 600.0
+    max_model_calls: int = 100
+    max_tool_calls: int = 200
+    max_total_tokens: int = 2_000_000
+    timeout_seconds: float = 1200.0
     sandbox: bool = False
     label: str = ""
 
@@ -91,6 +91,7 @@ class JobRecord(BaseModel):
     tokens_total: int = 0
     cache_hit_ratio: float = 0.0
     cost_usd: float = 0.0
+    session_id: str = ""
 
 
 class DecisionRecord(BaseModel):

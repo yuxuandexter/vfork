@@ -484,6 +484,10 @@ async def run_worker_task(
     t0 = time.monotonic()
     jid = job_id or f"wk-{uuid.uuid4().hex[:10]}"
     artifact_dir = store.artifact_dir(jid) if store is not None else None
+    if store is not None:
+        # Written up front so monitors can show what a running worker is doing and with which budget.
+        store.write_artifact(jid, "brief.txt", spec.brief)
+        store.write_artifact(jid, "spec.json", spec.model_dump_json(exclude={"brief"}, indent=2))
     active_backend = backend or AntigravityWorkerBackend()
     system_prompt = load_worker_base_prompt()
 
@@ -548,6 +552,8 @@ async def run_worker_task(
         stop_reason = out.stop_reason
         usage = out.usage
         verdict, summary, evidence, decisions = parse_worker_output(raw_text)
+        if not raw_text.strip() and stop_reason:
+            summary = f"No final report: the worker stopped with {stop_reason} before answering (raise the budget and re-run)."
     except asyncio.TimeoutError:
         error = f"Worker timed out after {spec.timeout_seconds}s"
         verdict = "BLOCKED"
