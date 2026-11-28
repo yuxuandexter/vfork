@@ -24,11 +24,12 @@ class WorkerSpec(BaseModel):
     max_tool_calls: int = 250
     max_total_tokens: int = 3_000_000
     compaction_threshold: int = 160_000
-    timeout_seconds: float = 1200.0
+    timeout_seconds: float | None = None  # None: effort ceiling (high 45 min, xhigh 60 min)
     offline: bool = False
     continue_from: str | None = None
     checkpoint_every_seconds: float = 300.0
-    checkpoint_every_calls: int = 25
+    checkpoint_every_calls: int = 15
+    size: Literal["S", "M", "L"] | None = None  # soft tool-call budget 40 / 80 / 150; None = M
     sandbox: bool = False
     label: str = ""
 
@@ -63,6 +64,8 @@ class WorkerReport(BaseModel):
     salvaged: bool = False
     readonly_changes: list[str] = Field(default_factory=list)
     resumable: bool = False
+    stuck: bool = False
+    extensions: int = 0
     checkpoint: str = ""
     attempt: int = 1
     continues: str | None = None

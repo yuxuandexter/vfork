@@ -638,7 +638,9 @@ def test_v0111_budgets_prompt_cache_order_offline_clamping_and_compaction(
     assert default_spec.max_model_calls == 120
     assert default_spec.max_tool_calls == 250
     assert default_spec.compaction_threshold == 160_000
-    assert default_spec.timeout_seconds == 1200.0
+    assert default_spec.timeout_seconds is None  # 0.114: effort ceiling when not given
+    from vfork.worker import time_ceiling
+    assert time_ceiling(default_spec) == 2700.0
 
     prompt_text = _build_user_prompt(default_spec, "/tmp/wt-slice-a", tmp_path / "art")
     assert prompt_text.index("COMMON HEADER") < prompt_text.index("Workspace: /tmp/wt-slice-a")

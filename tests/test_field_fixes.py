@@ -194,61 +194,6 @@ def test_board_shows_live_tool_call_progress(temp_store: JobStore) -> None:
     assert card["progress"] == "2/200 tool calls"
 
 
-def test_wrap_up_hook_denies_tools_near_the_time_limit_and_tool_budget(temp_store: JobStore) -> None:
-    from google.antigravity.types import ToolCall
-
-    from vfork.worker import build_wrap_up_hook, wrap_up_margin
-
-    now = {"t": 1000.0}
-    temp_store.create_job("wrap", "worker", "/r", status="running")
-    hook = build_wrap_up_hook(deadline=1100.0, max_tool_calls=40, store=temp_store, job_id="wrap", clock=lambda: now["t"])
-    call = ToolCall(name="run_command", args={"command": "ls"})
-
-    def decide(h):
-        r = h(call)
-        return asyncio.run(r) if asyncio.iscoroutine(r) else r
-
-    assert decide(hook).allow  # well before the deadline
-    now["t"] = 1100.0
-    res = decide(hook)
-    assert not res.allow and "time limit" in res.message and "final report" in res.message
-    decide(hook)
-    assert [e["text"] for e in temp_store.read_events("wrap") if e["kind"] == "warning"] == [
-        "Near the time limit; asked the worker to write its report"]  # logged once
-
-    budget = build_wrap_up_hook(deadline=10**12, max_tool_calls=10, clock=lambda: 0.0)
-    results = [decide(budget).allow for _ in range(10)]
-    assert results == [True] * 8 + [False, False]  # last 2 calls held back for the report
-
-    assert wrap_up_margin(1800) == 270 and wrap_up_margin(600) == 90 and wrap_up_margin(40) == 12
-
-
-# ---------------------------------------------------------------- 0.113: checkpoints and continuation
-
-def _decide(hook, name="run_command"):
-    from google.antigravity.types import ToolCall
-
-    r = hook(ToolCall(name=name, args={"command": "ls"}))
-    return asyncio.run(r) if asyncio.iscoroutine(r) else r
-
-
-def test_checkpoint_is_enforced_by_the_harness(tmp_path: Path) -> None:
-    from vfork.worker import CHECKPOINT_TOOL, Checkpoint, build_wrap_up_hook
-
-    now = {"t": 0.0}
-    cp = Checkpoint(tmp_path / "progress.md", every_seconds=300, every_calls=3, clock=lambda: now["t"])
-    hook = build_wrap_up_hook(deadline=10**9, max_tool_calls=1000, checkpoint=cp, clock=lambda: now["t"])
-    assert [_decide(hook).allow for _ in range(2)] == [True, True]
-    res = _decide(hook)  # third call since the last checkpoint
-    assert not res.allow and "record_progress" in res.message
-    assert _decide(hook, CHECKPOINT_TOOL).allow  # the checkpoint tool itself is never blocked
-    assert cp.tool()(done="read a.py", findings="bug at a.py:3", next_steps="fix it") == "Checkpoint saved."
-    assert "bug at a.py:3" in (tmp_path / "progress.md").read_text()
-    assert _decide(hook).allow  # counter reset
-    now["t"] = 301.0
-    assert not _decide(hook).allow  # time-based checkpoint
-
-
 def test_hard_timeout_is_salvaged_from_checkpoint_and_partial_log(temp_git_repo: Path, temp_store: JobStore) -> None:
     from vfork.worker import WorkerTimedOut
 
@@ -348,3 +293,107 @@ def test_run_wrapped_up_by_the_harness_is_resumable(temp_git_repo: Path, temp_st
     spec = WorkerSpec(brief="read six files", repo_path=str(temp_git_repo))
     report = asyncio.run(run_worker_task(spec, job_id="wk-wrap", store=temp_store, backend=WrappedUp([])))
     assert report.resumable and report.stop_reason == "" and report.verdict == "ISSUES"
+
+
+# ---------------------------------------------------------------- 0.114: RunControl (budget, progress, stagnation)
+
+def _ctl(**kw):
+    from vfork.worker import RunControl
+
+    clock = {"t": 0.0}
+    events: list[tuple[str, str]] = []
+    args = dict(soft_budget=20, hard_cap=250, total_seconds=3600, every_seconds=10**9, every_calls=10**9,
+                clock=lambda: clock["t"], log=lambda text, kind: events.append((kind, text)))
+    args.update(kw)
+    return RunControl(**args), clock, events
+
+
+def _allowed(ctl, n, name="view_file"):
+    return [ctl.decide(name).allow for _ in range(n)]
+
+
+def test_checkpoint_due_and_record_returns_budget(tmp_path: Path) -> None:
+    ctl, clock, events = _ctl(every_calls=3, checkpoint_path=tmp_path / "progress.md")
+    assert _allowed(ctl, 3) == [True, True, True]
+    res = ctl.decide("view_file")
+    assert not res.allow and "record_progress" in res.message and "Budget:" in res.message
+    assert ctl.decide("record_progress").allow  # the checkpoint tool is never refused
+    reply = ctl.tool()(done="read a.py", findings="bug at a.py:3", next_steps="fix", plan="[x] read\n[ ] fix")
+    assert reply.startswith("Checkpoint saved.") and "of 20 tool calls" in reply
+    assert "[x] read" in (tmp_path / "progress.md").read_text()
+    assert ctl.decide("view_file").allow
+    clock["t"] = 10**9  # time-based checkpoint
+    ctl.every_seconds = 300
+    assert not ctl.decide("view_file").allow
+
+
+def test_budget_is_extended_while_progress_is_recorded_then_wraps_up() -> None:
+    ctl, _, events = _ctl(soft_budget=20)
+    assert _allowed(ctl, 20) == [True] * 20  # no low-budget refusals on the way
+    ctl.record("step 1", "", "", plan="[x] a\n[ ] b")
+    assert ctl.decide("view_file").allow  # call 21: over budget with progress -> silent extension
+    assert ctl.extensions == 1 and ctl.soft == 30
+    assert "of 30 tool calls" in ctl.record("step 2", "", "", plan="[x] a\n[x] b")
+    ctl.mark_at_extension = ctl.marks[-1]  # pretend step 2 was the state at the extension
+    assert _allowed(ctl, 9) == [True] * 9  # calls 22-30
+    res = ctl.decide("view_file")  # call 31: over budget again, no new checkpoint since the extension
+    assert not res.allow and "without new progress" in res.message
+    assert any(t.startswith("Wrapping up (") for _, t in events)
+
+
+def test_two_checkpoints_without_progress_mark_the_run_stuck() -> None:
+    ctl, _, events = _ctl()
+    ctl.record("read a.py", "", "", plan="[x] read")
+    first = ctl.record("read a.py", "", "", plan="[x] read")
+    assert "change approach" in first and not ctl.stuck
+    ctl.record("  read   a.py ", "", "", plan="[x] read")
+    assert ctl.stuck
+    res = ctl.decide("view_file")
+    assert not res.allow and "no new progress" in res.message
+    assert any(t.startswith("Stuck:") for _, t in events)
+    ctl2, _, _ = _ctl()
+    ctl2.record("read a.py", "", "")
+    ctl2.record("read a.py", "", "")
+    ctl2.record("read a.py and b.py", "", "")  # progress resets the strikes
+    assert not ctl2.stuck and ctl2.strikes == 0
+
+
+def test_repeated_failing_command_is_flagged_once() -> None:
+    from types import SimpleNamespace
+
+    ctl, _, events = _ctl()
+    for i in range(2):
+        assert ctl.decide("run_command", "python long_sim.py", f"c{i}").allow
+        ctl.observe(SimpleNamespace(id=f"c{i}", result="Command timed out after 120s", error=None))
+    res = ctl.decide("run_command", "ls", "c3")
+    assert not res.allow and "long_sim.py" in res.message and "Do not run it again" in res.message
+    assert ctl.decide("run_command", "ls", "c4").allow
+    assert sum(1 for _, t in events if t.startswith("Repeated failing command")) == 1
+
+
+def test_budget_notices_and_hard_ceiling_by_effort() -> None:
+    from vfork.worker import time_ceiling
+
+    ctl, _, _ = _ctl(soft_budget=20)
+    assert _allowed(ctl, 20) == [True] * 20  # budget news never arrives as a refused call
+    assert time_ceiling(WorkerSpec(brief="x", repo_path="/r", effort="xhigh")) == 3600
+    assert time_ceiling(WorkerSpec(brief="x", repo_path="/r", effort="high")) == 2700
+    assert time_ceiling(WorkerSpec(brief="x", repo_path="/r", effort="high", timeout_seconds=600)) == 600
+
+
+def test_stuck_run_is_not_resumable_and_needs_new_directives(temp_git_repo: Path, temp_store: JobStore) -> None:
+    class Stuck(ScriptedBackend):
+        async def run(self, **kw):  # type: ignore[override]
+            temp_store.append_event("st1", "Stuck: no new progress in two checkpoints in a row", kind="warning")
+            temp_store.append_event("st1", "Wrapping up (no new progress in two checkpoints); asked the worker to write its report", kind="warning")
+            return _out("VERDICT: ISSUES\n\nSUMMARY:\nstuck on the build\n")
+
+    temp_store.create_job("st1", "worker", str(temp_git_repo), status="running")
+    report = asyncio.run(run_worker_task(WorkerSpec(brief="b", repo_path=str(temp_git_repo)), job_id="st1",
+                                         store=temp_store, backend=Stuck([])))
+    assert report.stuck and not report.resumable
+    temp_store.update_job("st1", status="completed", result_json=report.model_dump_json())
+    temp_store.create_job("st2", "worker", str(temp_git_repo), status="running")
+    again = asyncio.run(run_worker_task(WorkerSpec(brief="", repo_path=str(temp_git_repo), continue_from="st1"),
+                                        job_id="st2", store=temp_store, backend=ScriptedBackend([])))
+    assert again.verdict == "BLOCKED" and "got stuck" in again.error

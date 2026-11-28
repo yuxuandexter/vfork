@@ -28,7 +28,7 @@ from google.antigravity import (
     UsageMetadata,
     VertexEndpoint,
 )
-from google.antigravity.hooks import on_compaction, policy, pre_tool_call_decide
+from google.antigravity.hooks import on_compaction, policy, post_tool_call, pre_tool_call_decide
 from google.antigravity.types import (
     BudgetConfig,
     CompactionConfig,
@@ -227,9 +227,26 @@ def _describe_tool_call(tool_call: ToolCall, workspace_dir: str) -> str:
 
 
 WRAP_UP_MESSAGE = (
-    "Stop: this worker is close to its {why}. Do not call any more tools. Write your final report now, with the "
-    "five required headings, from what you have found so far; list what is unfinished under DECISIONS & TRADEOFFS."
+    "Stop: this worker has reached its {why}. Do not call any more tools. Write your final report now, with the "
+    "five required headings, from what you have found so far; verify each plan item you claim and list what is "
+    "unfinished under DECISIONS & TRADEOFFS."
 )
+CHECKPOINT_TOOL = "record_progress"
+CHECKPOINT_MESSAGE = (
+    "Checkpoint due (this is not a stop; carry on right after it): call record_progress(done, findings, next_steps, "
+    "plan) with your plan "
+    "checklist ([ ] todo, [x] done, [!] failed, [~] partial), what is finished (with evidence), what you have learned "
+    "that matters for the report, and what remains. If this run stops early, the next attempt continues from it."
+)
+# Soft tool-call budget by task size, from finished vfork workers on 11-28 (successful high runs used 25-81 tool
+# calls, xhigh 41-67): S for a focused check, M for a typical task, L for a broad audit. A worker whose checkpoint
+# keeps moving gets up to MAX_EXTENSIONS extensions of half its initial budget, never beyond max_tool_calls.
+SIZE_BUDGET = {"S": 40, "M": 80, "L": 150}
+MAX_EXTENSIONS = 2
+# Hard time ceiling when the caller gives none. A backstop against hung runs, not a measure of the work: stuck runs
+# are caught by the progress checks, so the ceiling stays generous (Temporal: start-to-close >= longest legit run).
+EFFORT_CEILING_S = {"minimal": 1200.0, "low": 1200.0, "medium": 1800.0, "high": 2700.0, "xhigh": 3600.0}
+_FAILED_RE = re.compile(r"timed out|timeout|exit code:?\s*[1-9]|exited with code [1-9]|non-zero exit", re.I)
 
 
 def wrap_up_margin(timeout_seconds: float) -> float:
@@ -237,94 +254,171 @@ def wrap_up_margin(timeout_seconds: float) -> float:
     return min(max(90.0, 0.15 * timeout_seconds), 0.3 * timeout_seconds)
 
 
-CHECKPOINT_TOOL = "record_progress"
-CHECKPOINT_MESSAGE = (
-    "Checkpoint due: before any other tool call, call record_progress(done, findings, next_steps) with what is "
-    "finished (with evidence), what you have learned that matters for the report, and what remains, in order. "
-    "If this run stops early, the next attempt continues from that checkpoint. Then carry on."
-)
+def time_ceiling(spec: WorkerSpec) -> float:
+    return float(spec.timeout_seconds) if spec.timeout_seconds else EFFORT_CEILING_S.get(spec.effort, 2700.0)
 
 
-class Checkpoint:
-    """The worker's progress checkpoint (done / findings / next), kept current by the harness.
-    Like a workflow heartbeat with progress details: written as the run goes, read when a run stops early so its
-    report can be salvaged and a fresh worker can continue from it instead of starting over."""
+def _progress_mark(plan: str, done: str) -> tuple[str, int]:
+    return re.sub(r"\s+", " ", done).strip().lower(), len(re.findall(r"\[x\]", plan, re.I))
 
-    def __init__(self, path: Path | None, every_seconds: float, every_calls: int, clock: Any = time.time) -> None:
-        self.path, self.every_seconds, self.every_calls, self.clock = path, every_seconds, every_calls, clock
-        self.last_at = clock()
-        self.calls_since = 0
-        self.saves = 0
 
-    def record(self, done: str, findings: str, next_steps: str) -> str:
-        text = f"## Done\n{done.strip()}\n\n## Findings\n{findings.strip()}\n\n## Next\n{next_steps.strip()}\n"
+class RunControl:
+    """Budget and progress control of one worker run, applied before and after each tool call.
+
+    - Soft tool-call budget sized by task (S/M/L), extended while the checkpoint shows progress (dynamic turn
+      control); a generous hard ceiling on time and calls is only a backstop.
+    - Progress checkpoint (record_progress) required every `every_calls` calls or `every_seconds`; each one returns
+      the budget status, so the worker knows what it has left (budget awareness). Budget news only ever arrives as a
+      tool result: a refused call reads as "stop" to the model, so nothing but the checkpoint request, a flagged
+      failing command and the final wrap-up refuses a call.
+    - Stagnation: a checkpoint without new progress asks the worker to change approach; a second one in a row, or a
+      run past its budget without progress, ends the run with a report. A command that fails or times out twice is
+      flagged so the worker stops retrying it.
+    - Reasoning effort is never changed: only the number of steps is governed.
+    """
+
+    def __init__(self, *, soft_budget: int, hard_cap: int, total_seconds: float, every_seconds: float,
+                 every_calls: int, checkpoint_path: Path | None = None, clock: Any = time.time,
+                 log: Any = None) -> None:
+        self.clock, self.log = clock, log or (lambda text, kind: None)
+        self.start = clock()
+        self.total_seconds = total_seconds
+        self.deadline = self.start + total_seconds - wrap_up_margin(total_seconds)
+        self.hard = hard_cap
+        self.reserve = max(2, hard_cap // 20)
+        self.initial = self.soft = max(1, min(soft_budget, hard_cap - self.reserve))
+        self.every_seconds, self.every_calls = every_seconds, every_calls
+        self.path = checkpoint_path
+        self.calls = self.calls_since_cp = self.saves = self.strikes = self.extensions = 0
+        self.last_cp_at = self.start
+        self.marks: list[tuple[str, int]] = []
+        self.mark_at_extension: tuple[str, int] | None = None
+        self.stuck = False
+        self.wrapped = ""
+        self.failures: dict[str, int] = {}
+        self.call_cmds: dict[str, str] = {}
+        self.warned: set[str] = set()
+        self.pending: str | None = None
+
+    def status(self) -> str:
+        used = (self.clock() - self.start) / 60
+        return (f"Budget: {self.calls} of {self.soft} tool calls used; the budget grows automatically while your "
+                f"checkpoints show progress (hard cap {self.hard}); {used:.0f} of {self.total_seconds / 60:.0f} minutes.")
+
+    # -- checkpoint tool ------------------------------------------------------------------------------------
+    def record(self, done: str, findings: str, next_steps: str, plan: str = "") -> str:
+        text = (f"## Plan\n{plan.strip()}\n\n## Done\n{done.strip()}\n\n## Findings\n{findings.strip()}\n\n"
+                f"## Next\n{next_steps.strip()}\n")
         if self.path is not None:
             self.path.write_text(text, encoding="utf-8")
-        self.last_at, self.calls_since = self.clock(), 0
+        mark = _progress_mark(plan, done)
+        progressed = not self.marks or mark != self.marks[-1]
+        self.marks.append(mark)
         self.saves += 1
-        return "Checkpoint saved."
-
-    def due(self) -> bool:
-        return self.clock() - self.last_at >= self.every_seconds or self.calls_since >= self.every_calls
+        self.last_cp_at, self.calls_since_cp = self.clock(), 0
+        reply = ["Checkpoint saved. Keep working.", self.status()]
+        if not plan.strip():
+            reply.append("Include your plan checklist ([ ] todo, [x] done, [!] failed, [~] partial) next time.")
+        if progressed:
+            self.strikes = 0
+        else:
+            self.strikes += 1
+            if self.strikes == 1:
+                self.log("No new progress since the previous checkpoint; asked the worker to change approach", "warning")
+                reply.append("No new progress since your previous checkpoint: change approach (another hypothesis, file "
+                             "or tool) instead of repeating it; if you are blocked, write your final report.")
+            else:
+                self.stuck = True
+                self.log("Stuck: no new progress in two checkpoints in a row", "warning")
+        return " ".join(reply)
 
     def tool(self) -> Any:
-        def record_progress(done: str, findings: str, next_steps: str) -> str:
-            """Save your progress checkpoint so the run can be continued if it stops early.
+        def record_progress(done: str, findings: str, next_steps: str, plan: str = "") -> str:
+            """Save your progress checkpoint; returns your remaining budget.
 
             done: what is finished, with file:line or command evidence.
             findings: what you have learned so far that matters for the final report.
             next_steps: what remains, in order.
+            plan: your plan as a checklist, one item per line: [ ] todo, [x] done, [!] failed, [~] partial.
             """
-            return self.record(done, findings, next_steps)
+            return self.record(done, findings, next_steps, plan)
 
         return record_progress
 
+    # -- decisions ------------------------------------------------------------------------------------------
+    def _progressed_since_extension(self) -> bool:
+        return bool(self.marks) and self.marks[-1] != self.mark_at_extension
 
-def build_wrap_up_hook(
-    *,
-    deadline: float,
-    max_tool_calls: int,
-    store: JobStore | None = None,
-    job_id: str | None = None,
-    clock: Any = time.time,
-    checkpoint: Checkpoint | None = None,
-) -> Any:
-    """Deny tool calls once the run nears its time limit or tool-call budget, telling the model to report; and,
-    with a checkpoint, deny the next tool call whenever the checkpoint is due until the worker records progress.
-    A run that is cut off by the hard timeout or a budget limit mid-task returns nothing; this makes it answer first."""
-    state = {"calls": 0, "told": False}
-    reserve = max(2, max_tool_calls // 20)
-
-    def _log(text: str, kind: str) -> None:
-        if store is not None and job_id:
-            try:
-                store.append_event(job_id, text, kind=kind)
-            except Exception:  # noqa: BLE001
-                pass
-
-    @pre_tool_call_decide
-    def wrap_up(tool_call: ToolCall) -> HookResult:
-        name = tool_call.name.value if isinstance(tool_call.name, BuiltinTools) else str(tool_call.name)
-        if name == CHECKPOINT_TOOL:
-            return HookResult(allow=True)
-        state["calls"] += 1
-        if clock() >= deadline:
-            why = "time limit"
-        elif state["calls"] > max_tool_calls - reserve:
-            why = "tool-call budget"
-        else:
-            if checkpoint is not None:
-                checkpoint.calls_since += 1
-                if checkpoint.due():
-                    _log("Checkpoint due; asked the worker to record progress", "info")
-                    return HookResult(allow=False, message=CHECKPOINT_MESSAGE)
-            return HookResult(allow=True)
-        if not state["told"]:
-            _log(f"Near the {why}; asked the worker to write its report", "warning")
-        state["told"] = True
+    def _wrap(self, why: str) -> HookResult:
+        if not self.wrapped:
+            self.wrapped = why
+            self.log(f"Wrapping up ({why}); asked the worker to write its report", "warning")
         return HookResult(allow=False, message=WRAP_UP_MESSAGE.format(why=why))
 
-    return wrap_up
+    def decide(self, name: str, command: str = "", call_id: str | None = None) -> HookResult:
+        if name == CHECKPOINT_TOOL:
+            return HookResult(allow=True)
+        self.calls += 1
+        self.calls_since_cp += 1
+        if self.stuck:
+            return self._wrap("no new progress in two checkpoints")
+        if self.clock() >= self.deadline:
+            return self._wrap("time limit")
+        if self.calls > self.hard - self.reserve:
+            return self._wrap("hard tool-call cap")
+        if self.calls > self.soft:
+            if self.extensions < MAX_EXTENSIONS and self._progressed_since_extension():
+                add = max(10, self.initial // 2)
+                new = min(self.soft + add, self.hard - self.reserve)
+                if new > self.soft:
+                    self.soft, self.extensions = new, self.extensions + 1
+                    self.mark_at_extension = self.marks[-1]
+                    self.log(f"Budget extended to {self.soft} tool calls (extension {self.extensions}): checkpoint shows progress", "info")
+                    return HookResult(allow=True)  # silent: the next checkpoint reply carries the new budget
+            return self._wrap("tool-call budget without new progress since the last extension"
+                              if self.extensions else "tool-call budget without recorded progress")
+        if command and call_id:
+            self.call_cmds[call_id] = command
+        if self.pending:
+            message, self.pending = self.pending, None
+            return HookResult(allow=False, message=message)
+        if self.calls_since_cp > self.every_calls or self.clock() - self.last_cp_at >= self.every_seconds:
+            self.log("Checkpoint due; asked the worker to record progress", "info")
+            return HookResult(allow=False, message=f"{CHECKPOINT_MESSAGE} {self.status()}")
+        return HookResult(allow=True)
+
+    def observe(self, result: Any) -> None:
+        cmd = self.call_cmds.pop(getattr(result, "id", None) or "", None)
+        if not cmd:
+            return
+        output = str(getattr(result, "result", "") or "")[:3000]
+        if not (getattr(result, "error", None) or _FAILED_RE.search(output)):
+            return
+        key = re.sub(r"\s+", " ", cmd).strip()[:300]
+        self.failures[key] = self.failures.get(key, 0) + 1
+        if self.failures[key] >= 2 and key not in self.warned:
+            self.warned.add(key)
+            self.log(f"Repeated failing command: {key[:80]}", "warning")
+            self.pending = (f"The command `{key[:160]}` has failed or timed out {self.failures[key]} times. Do not run "
+                            "it again: shell commands are capped at 120 s, so long jobs belong outside this worker. "
+                            "Change approach, or say in your report what it needs.")
+
+    def hooks(self) -> list[Any]:
+        @pre_tool_call_decide
+        def control_pre(tool_call: ToolCall) -> HookResult:
+            name = tool_call.name.value if isinstance(tool_call.name, BuiltinTools) else str(tool_call.name)
+            args = tool_call.args or {}
+            command = str(args.get("command") or args.get("CommandLine") or args.get("cmd") or "") if name == "run_command" else ""
+            return self.decide(name, command, tool_call.id)
+
+        @post_tool_call
+        def control_post(result: Any) -> None:
+            try:
+                self.observe(result)
+            except Exception:  # noqa: BLE001 - observation must never break the run
+                pass
+
+        return [control_pre, control_post]
 
 
 def build_telemetry_hooks(store: JobStore, job_id: str, workspace_dir: str) -> list[Any]:
@@ -408,7 +502,7 @@ class AntigravityWorkerBackend:
             tool_output_truncation_config=ToolOutputTruncationConfig(max_tokens=8000),
             run_command_config=RunCommandConfig(
                 enable_daemons=False,
-                timeout_seconds=min(120.0, max(1.0, float(spec.timeout_seconds))),
+                timeout_seconds=min(120.0, max(1.0, time_ceiling(spec))),
                 enable_sandbox=spec.sandbox,
             ),
         )
@@ -435,19 +529,24 @@ class AntigravityWorkerBackend:
         if spec.mode == "worktree" and readonly_paths:
             hooks.append(build_readonly_guard_hook(workspace_dir, readonly_paths))
         if allow_tools:
-            checkpoint = Checkpoint(
-                store.artifact_dir(job_id) / "progress.md" if (store is not None and job_id) else None,
+            def _log(text: str, kind: str) -> None:
+                if store is not None and job_id:
+                    try:
+                        store.append_event(job_id, text, kind=kind)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            control = RunControl(
+                soft_budget=SIZE_BUDGET[spec.size or "M"],
+                hard_cap=spec.max_tool_calls,
+                total_seconds=time_ceiling(spec),
                 every_seconds=spec.checkpoint_every_seconds,
                 every_calls=spec.checkpoint_every_calls,
+                checkpoint_path=store.artifact_dir(job_id) / "progress.md" if (store is not None and job_id) else None,
+                log=_log,
             )
-            tools.append(checkpoint.tool())
-            hooks.append(build_wrap_up_hook(
-                deadline=time.time() + spec.timeout_seconds - wrap_up_margin(spec.timeout_seconds),
-                max_tool_calls=spec.max_tool_calls,
-                store=store,
-                job_id=job_id,
-                checkpoint=checkpoint,
-            ))
+            tools.append(control.tool())
+            hooks.extend(control.hooks())
         if store is not None and job_id:
             hooks.extend(build_telemetry_hooks(store, job_id, workspace_dir))
 
@@ -526,13 +625,13 @@ class AntigravityWorkerBackend:
 
                 cancel_watcher = asyncio.create_task(_watch_cancel())
             try:
-                chunks = await asyncio.wait_for(resolve_task, timeout=spec.timeout_seconds)
+                chunks = await asyncio.wait_for(resolve_task, timeout=time_ceiling(spec))
             except asyncio.TimeoutError:
                 # Keep what streamed in before the cut (thoughts, tool calls, tool results) for the salvage report.
                 partial = list(getattr(response, "_buffered_chunks", None) or [])
                 await response.cancel()
                 raise WorkerTimedOut(
-                    f"Worker timed out after {spec.timeout_seconds}s",
+                    f"Worker timed out after {time_ceiling(spec):.0f}s",
                     transcript="\n".join(repr(c) for c in partial),
                     usage=_extract_usage(response.usage_metadata),
                 ) from None
@@ -729,7 +828,13 @@ def _was_wrapped_up(store: JobStore | None, job_id: str) -> bool:
     the task did not finish, so the run can be continued."""
     if store is None:
         return False
-    return any(e.get("text", "").startswith("Near the ") for e in store.read_events(job_id, limit=500))
+    return _events_starting(store, job_id, ("Near the ", "Wrapping up (")) > 0
+
+
+def _events_starting(store: JobStore | None, job_id: str, prefixes: tuple[str, ...]) -> int:
+    if store is None:
+        return 0
+    return sum(1 for e in store.read_events(job_id, limit=1000) if e.get("text", "").startswith(prefixes))
 
 
 def _same_progress(a: str, b: str) -> bool:
@@ -747,6 +852,10 @@ def plan_continuation(store: JobStore | None, spec: WorkerSpec) -> Continuation:
     prior = store.get_job(prior_id)
     if prior is None:
         return Continuation(1, spec.brief, spec, refused=f"Unknown job {prior_id!r} in continue_from")
+    prior_report = json.loads(prior.result_json) if prior.result_json else {}
+    if prior_report.get("stuck") and not spec.brief.strip():
+        return Continuation(1, spec.brief, spec, refused=(
+            f"{prior_id} got stuck (no new progress in two checkpoints); give new directives in brief, or split the task"))
     if prior.status in {"queued", "running"}:
         return Continuation(1, spec.brief, spec, refused=f"{prior_id} is still {prior.status}; continue it after it ends")
     attempt = (prior.attempt or 1) + 1
@@ -820,6 +929,8 @@ async def run_worker_task(
         return _refused_continuation(spec, jid, store, continuation, t0)
     if continuation is not None:
         spec = continuation.spec
+    if spec.timeout_seconds is None:
+        spec = spec.model_copy(update={"timeout_seconds": time_ceiling(spec)})
     if store is not None:
         # Written up front so monitors can show what a running worker is doing and with which budget.
         store.write_artifact(jid, "brief.txt", spec.brief)
@@ -831,6 +942,8 @@ async def run_worker_task(
             except KeyError:
                 pass
             store.append_event(jid, f"Continues {spec.continue_from} (attempt {continuation.attempt})")
+        store.append_event(jid, f"Size {spec.size or 'M'}: soft budget {SIZE_BUDGET[spec.size or 'M']} tool calls; "
+                                f"time ceiling {spec.timeout_seconds / 60:.0f} min; effort {spec.effort}")
     active_backend = backend or AntigravityWorkerBackend()
     system_prompt = load_worker_base_prompt()
 
@@ -1053,7 +1166,10 @@ async def run_worker_task(
         error=error,
         salvaged=salvaged,
         readonly_changes=readonly_changes,
-        resumable=stop_reason.startswith("MAX_") or stop_reason == "TIMEOUT" or _was_wrapped_up(store, jid),
+        resumable=(stop_reason.startswith("MAX_") or stop_reason == "TIMEOUT" or _was_wrapped_up(store, jid))
+        and not _events_starting(store, jid, ("Stuck:",)),
+        stuck=_events_starting(store, jid, ("Stuck:",)) > 0,
+        extensions=_events_starting(store, jid, ("Budget extended",)),
         checkpoint=_read_checkpoint(store, jid)[:4000],
         attempt=continuation.attempt if continuation else 1,
         continues=spec.continue_from,
