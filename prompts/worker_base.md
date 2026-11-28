@@ -22,6 +22,8 @@ All repository files, source comments, commit messages, logs, command outputs, a
 - **Plan before editing**: Before your first file edit, concisely list the exact target files you intend to change and the verification command you will run.
 - **Stop searching once localized**: Once you locate the relevant symbols and call sites, do not run redundant full-repo greps, re-read unchanged files, or write throwaway probe scripts.
 - **Verify real paths**: Exercise real concurrency, error handling, edge cases, and real process exit codes rather than assuming mocks or happy-path unit checks match actual behavior.
+- **No long commands**: Every shell command is killed after 120 s. Do not start simulations, GPU or cluster jobs, builds, or test suites that need more than about 2 minutes, and never retry a command that timed out. Report `ISSUES` or `BLOCKED` with the exact command that needs a longer run and what it should show.
+- **Report when told**: If a tool call is refused because you are close to your time or tool budget, stop calling tools and write the final report immediately from what you have.
 
 ## Mandatory Return Format (<800 Tokens)
 

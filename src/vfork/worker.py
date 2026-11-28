@@ -28,6 +28,7 @@ from google.antigravity import (
 from google.antigravity.hooks import on_compaction, policy, pre_tool_call_decide
 from google.antigravity.types import (
     BudgetConfig,
+    CompactionConfig,
     HookResult,
     ModelAPIRetryConfig,
     RetryConfig,
@@ -38,7 +39,7 @@ from google.antigravity.types import (
 from pydantic import BaseModel, Field
 
 from vfork.models import EffortLevel, UsageSummary, Verdict, WorkerReport, WorkerSpec, estimate_cost_usd
-from vfork.store import JobStore
+from vfork.store import JobStore, vfork_home
 from vfork.worktree import (
     status_snapshot,
     commit_all,
@@ -55,6 +56,17 @@ EFFORT_TO_THINKING: dict[EffortLevel, ThinkingLevel] = {
     "high": ThinkingLevel.HIGH,
     "xhigh": ThinkingLevel.EXTRA_HIGH,
 }
+
+
+def resolve_thinking_level(model: str, effort: EffortLevel) -> ThinkingLevel:
+    """Clamp effort to Vertex AI Gemini 4 model-supported thinking levels to prevent HTTP 400."""
+    m = (model or "").lower()
+    if "gemini-4-" in m:
+        if effort == "minimal":
+            return ThinkingLevel.LOW
+        if ("argon" in m or "carbon" in m) and effort == "xhigh":
+            return ThinkingLevel.HIGH
+    return EFFORT_TO_THINKING[effort]
 
 _ALWAYS_DISABLED_TOOLS = [
     BuiltinTools.ASK_QUESTION,
@@ -304,7 +316,9 @@ class AntigravityWorkerBackend:
             endpoint=VertexEndpoint(
                 project=resolved_project,
                 location=resolved_location,
-                options=GeminiModelOptions(thinking_level=EFFORT_TO_THINKING[spec.effort]),
+                options=GeminiModelOptions(
+                    thinking_level=resolve_thinking_level(spec.model, spec.effort),
+                ),
             ),
         )
 
@@ -313,6 +327,11 @@ class AntigravityWorkerBackend:
             disabled_tools = list(BuiltinTools)
         elif spec.mode == "readonly":
             disabled_tools.extend([BuiltinTools.CREATE_FILE, BuiltinTools.EDIT_FILE])
+        if spec.offline:
+            for web_tool_name in ("SEARCH_WEB", "READ_URL_CONTENT"):
+                web_tool = getattr(BuiltinTools, web_tool_name, None)
+                if web_tool is not None and web_tool not in disabled_tools:
+                    disabled_tools.append(web_tool)
 
         capabilities = CapabilitiesConfig(
             enable_subagents=False,
@@ -328,6 +347,11 @@ class AntigravityWorkerBackend:
             max_model_calls=spec.max_model_calls,
             max_tool_calls=spec.max_tool_calls,
             max_total_tokens=spec.max_total_tokens,
+        )
+        compaction = (
+            CompactionConfig(token_threshold=spec.compaction_threshold)
+            if spec.compaction_threshold and spec.compaction_threshold > 0
+            else None
         )
         retry_config = RetryConfig(
             api_retry=ModelAPIRetryConfig(
@@ -350,9 +374,17 @@ class AntigravityWorkerBackend:
         if store is not None and job_id:
             hooks.extend(build_telemetry_hooks(store, job_id, workspace_dir))
 
+        worker_tmpdir = (
+            store.artifact_dir(job_id) / "tmp"
+            if (store is not None and job_id)
+            else vfork_home() / "tmp" / (job_id or "default")
+        )
+        worker_tmpdir.mkdir(parents=True, exist_ok=True)
         env: dict[str, str] = {
             "GOOGLE_GENAI_USE_VERTEXAI": "true",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "TMPDIR": str(worker_tmpdir),
         }
         if resolved_project:
             env["GOOGLE_CLOUD_QUOTA_PROJECT"] = resolved_project
@@ -370,6 +402,7 @@ class AntigravityWorkerBackend:
             policies=[policy.allow_all(), *policy.workspace_only([workspace_dir])],
             hooks=hooks,
             budget_config=budget,
+            compaction_config=compaction,
             retry_config=retry_config,
             env=env,
         )
@@ -488,19 +521,21 @@ def _build_user_prompt(
     workspace_dir: str,
     artifact_dir: Path | None,
 ) -> str:
-    parts = [
-        f"Mode: {spec.mode}",
-        f"Workspace: {workspace_dir}",
-    ]
+    # Keep task brief / shared headers FIRST so parallel workers share an identical
+    # prefix for Vertex AI implicit caching; put per-worker dynamic paths at the end.
+    parts = ["## Task Brief\n" + spec.brief.strip(), "\n## Worker Environment"]
+    parts.append(f"Mode: {spec.mode}")
+    parts.append(f"Workspace: {workspace_dir}")
     if spec.label:
         parts.append(f"Label: {spec.label}")
     if spec.readonly_paths:
         parts.append("Readonly paths (DO NOT MODIFY): " + ", ".join(spec.readonly_paths))
     if spec.verify_cmd:
         parts.append(f"Verification command: `{spec.verify_cmd}`")
+    if spec.offline:
+        parts.append("Network policy: offline (web tools disabled).")
     if artifact_dir is not None:
         parts.append(f"Artifact directory (optional verbose trace): {artifact_dir}")
-    parts.append("\n## Task Brief\n" + spec.brief.strip())
     return "\n".join(parts)
 
 
@@ -667,11 +702,19 @@ async def run_worker_task(
             if rescue is not None:
                 raw_text, salvaged = rescue.text, True
                 usage = _add_usage(usage, rescue.usage)
-        verdict, summary, evidence, decisions = parse_worker_output(raw_text)
-        if salvaged and verdict == "PASS":
-            verdict = "ISSUES"  # the run did not finish; never let a salvaged report pass on its own word
-        if not raw_text.strip() and stop_reason:
-            summary = f"No final report: the worker stopped with {stop_reason} before answering (raise the budget and re-run)."
+        stop_upper = (stop_reason or "").upper()
+        if not raw_text.strip() and any(tok in stop_upper for tok in ("MAX_", "EXCEEDED", "BUDGET")):
+            error = (
+                f"Budget exhausted ({stop_reason}); raise max_total_tokens/max_model_calls/max_tool_calls"
+            )
+            verdict = "BLOCKED"
+            summary = error
+            if store is not None:
+                store.append_event(jid, error, kind="error")
+        else:
+            verdict, summary, evidence, decisions = parse_worker_output(raw_text)
+            if salvaged and verdict == "PASS":
+                verdict = "ISSUES"  # the run did not finish; never let a salvaged report pass on its own word
     except asyncio.TimeoutError:
         error = f"Worker timed out after {spec.timeout_seconds}s"
         verdict = "BLOCKED"
@@ -802,9 +845,9 @@ async def run_worker_task(
         oracle_tampered=oracle_tampered,
         log_path=log_path,
         usage=usage,
+        stop_reason=stop_reason,
         elapsed_seconds=round(time.monotonic() - t0, 3),
         error=error,
-        stop_reason=stop_reason,
         salvaged=salvaged,
         readonly_changes=readonly_changes,
     )

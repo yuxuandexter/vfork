@@ -12,7 +12,13 @@ from typing import Any
 from vfork.models import UsageSummary, WorkerSpec
 from vfork.server import create_server
 from vfork.store import JobStore
-from vfork.worker import AntigravityWorkerBackend, BackendOutput, run_worker_task
+from vfork.worker import (
+    AntigravityWorkerBackend,
+    BackendOutput,
+    _build_user_prompt,
+    resolve_thinking_level,
+    run_worker_task,
+)
 from vfork.worktree import commit_all, create_worktree, remove_worktree
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -615,3 +621,82 @@ def test_job_status_cancel_and_batch_token_rollup(
         assert final_status["active"] is False
 
     asyncio.run(_run())
+
+
+def test_v0111_budgets_prompt_cache_order_offline_clamping_and_compaction(
+    temp_git_repo: Path, temp_store: JobStore, tmp_path: Path
+) -> None:
+    from google.antigravity import BuiltinTools, ThinkingLevel
+
+    # 1. Realistic production defaults + cache-first prompt ordering.
+    default_spec = WorkerSpec(
+        brief="COMMON HEADER\nDo slice A",
+        repo_path=str(temp_git_repo),
+        label="slice-a",
+    )
+    assert default_spec.max_total_tokens == 3_000_000
+    assert default_spec.max_model_calls == 120
+    assert default_spec.max_tool_calls == 250
+    assert default_spec.compaction_threshold == 160_000
+    assert default_spec.timeout_seconds == 1200.0
+
+    prompt_text = _build_user_prompt(default_spec, "/tmp/wt-slice-a", tmp_path / "art")
+    assert prompt_text.index("COMMON HEADER") < prompt_text.index("Workspace: /tmp/wt-slice-a")
+
+    # 2. Gemini 4 thinking_level clamping (prevents HTTP 400).
+    assert resolve_thinking_level("gemini-4-neon", "minimal") == ThinkingLevel.LOW
+    assert resolve_thinking_level("gemini-4-neon", "xhigh") == ThinkingLevel.EXTRA_HIGH
+    assert resolve_thinking_level("gemini-4-hydrogen", "minimal") == ThinkingLevel.LOW
+    assert resolve_thinking_level("gemini-4-argon", "xhigh") == ThinkingLevel.HIGH
+    assert resolve_thinking_level("gemini-4-carbon", "xhigh") == ThinkingLevel.HIGH
+
+    # 3. Offline disables web tools, sets compaction_config + isolated TMPDIR + GIT_TERMINAL_PROMPT.
+    spec = WorkerSpec(
+        brief="Offline audit",
+        repo_path=str(tmp_path),
+        mode="readonly",
+        model="gemini-4-neon",
+        effort="minimal",
+        offline=True,
+    )
+    cfg = AntigravityWorkerBackend.build_config(
+        spec=spec,
+        workspace_dir=str(tmp_path),
+        system_prompt="static",
+        readonly_paths=[],
+        project="hao-ai-lab-trc",
+        location="global",
+        store=temp_store,
+        job_id="wk-offline-1",
+    )
+    assert cfg.compaction_config is not None
+    assert cfg.compaction_config.token_threshold == 160_000
+    assert cfg.capabilities is not None
+    disabled = set(cfg.capabilities.disabled_tools or [])
+    for web_name in ("SEARCH_WEB", "READ_URL_CONTENT"):
+        if hasattr(BuiltinTools, web_name):
+            assert getattr(BuiltinTools, web_name) in disabled
+    assert cfg.env is not None
+    assert cfg.env["GIT_TERMINAL_PROMPT"] == "0"
+    assert "wk-offline-1" in cfg.env["TMPDIR"]
+    text_model = next(m for m in (cfg.models or []) if m.name == "gemini-4-neon")
+    assert text_model.endpoint is not None
+    assert text_model.endpoint.options.thinking_level == ThinkingLevel.LOW
+    assert text_model.endpoint.options.service_tier is None
+    assert text_model.endpoint.http_headers is None
+
+    # 4. Empty text + MAX_TOTAL_TOKENS_EXCEEDED surfaces explicit BLOCKED budget failure.
+    class BudgetExhaustedBackend:
+        async def run(self, **kwargs: Any) -> BackendOutput:
+            return BackendOutput(text="", stop_reason="MAX_TOTAL_TOKENS_EXCEEDED")
+
+    report = asyncio.run(
+        run_worker_task(
+            default_spec,
+            store=temp_store,
+            backend=BudgetExhaustedBackend(),
+        )
+    )
+    assert report.verdict == "BLOCKED"
+    assert report.stop_reason == "MAX_TOTAL_TOKENS_EXCEEDED"
+    assert report.error is not None and "Budget exhausted" in report.error

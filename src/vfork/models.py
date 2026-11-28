@@ -20,10 +20,12 @@ class WorkerSpec(BaseModel):
     verify_cmd: str | None = None
     readonly_paths: list[str] = Field(default_factory=list)
     base_ref: str = "HEAD"
-    max_model_calls: int = 100
-    max_tool_calls: int = 200
-    max_total_tokens: int = 2_000_000
+    max_model_calls: int = 120
+    max_tool_calls: int = 250
+    max_total_tokens: int = 3_000_000
+    compaction_threshold: int = 160_000
     timeout_seconds: float = 1200.0
+    offline: bool = False
     sandbox: bool = False
     label: str = ""
 
@@ -52,9 +54,9 @@ class WorkerReport(BaseModel):
     oracle_tampered: list[str] = Field(default_factory=list)
     log_path: str = ""
     usage: UsageSummary = Field(default_factory=UsageSummary)
+    stop_reason: str = ""
     elapsed_seconds: float = 0.0
     error: str | None = None
-    stop_reason: str = ""
     salvaged: bool = False
     readonly_changes: list[str] = Field(default_factory=list)
 
