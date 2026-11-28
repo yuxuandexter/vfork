@@ -80,8 +80,22 @@ def create_server(
 ) -> Any:
     job_store = store or JobStore()
     owner_session = detect_session_id() if session_id is None else session_id
+    # Cap on running workers per session, enforced across all batches and vfork-mcp processes of that session.
+    max_running = max(1, int(os.environ.get("VFORK_MAX_RUNNING", "12")))
+    if owner_session:
+        # One server per session: anything still active under this session died with the previous server.
+        job_store.fail_orphans(owner_session)
     active_tasks: dict[str, asyncio.Task[Any]] = {}
     server = _MCPServer("vfork")
+
+    async def _claim_slot(job_id: str) -> None:
+        waiting = False
+        while not job_store.try_start(job_id, owner_session, max_running):
+            if not waiting:
+                job_store.update_job(job_id, last_event=f"Waiting for a free slot ({max_running} running in this session)")
+                waiting = True
+            await asyncio.sleep(2.0)
+        job_store.update_job(job_id, last_event="Starting worker...")
 
     backend: WorkerBackend | None = runner if (runner is not None and hasattr(runner, "run")) else None
     custom_fn: Callable[..., Awaitable[WorkerReport]] | None = (
@@ -118,6 +132,12 @@ def create_server(
     def _terminal_phase(spec: WorkerSpec, report: WorkerReport) -> tuple[str, str]:
         if report.oracle_tampered:
             return "attention", f"Blocked · touched readonly {', '.join(report.oracle_tampered)}"
+        if report.stop_reason.startswith("MAX_"):
+            if report.salvaged:
+                return "attention", f"Budget hit ({report.stop_reason}) · report salvaged from work log"
+            return "attention", f"Budget hit ({report.stop_reason}) · no report"
+        if report.readonly_changes:
+            return "attention", f"Readonly run changed {len(report.readonly_changes)} file(s)"
         if report.verdict == "BLOCKED":
             return "attention", report.error or "Blocked"
         if report.verdict == "ISSUES":
@@ -171,19 +191,20 @@ def create_server(
             job_id,
             "worker",
             repo_path,
-            status="running",
+            status="queued",
             summary=title,
             label=title,
             model=model,
             effort=effort,
             mode=mode,
             phase="running",
-            last_event="Starting worker...",
+            last_event="Queued...",
             session_id=owner_session,
         )
 
         async def _execute() -> dict[str, Any]:
             try:
+                await _claim_slot(job_id)
                 report = await _run_one(spec, job_id=job_id)
                 branches = [report.worktree_branch] if report.worktree_branch else []
                 payload = report.model_dump()
@@ -261,7 +282,7 @@ def create_server(
                     sub_id,
                     "worker",
                     spec.repo_path,
-                    status="running",
+                    status="queued",
                     summary=title,
                     parent_id=job_id,
                     label=title,
@@ -273,8 +294,8 @@ def create_server(
                     session_id=owner_session,
                 )
                 async with sem:
-                    job_store.update_job(sub_id, last_event="Starting worker...")
                     try:
+                        await _claim_slot(sub_id)
                         report = await _run_one(spec, job_id=sub_id)
                     except asyncio.CancelledError:
                         job_store.update_job(
@@ -461,8 +482,10 @@ def create_server(
         worktree_path: str | None = None,
         verify_cmd: str | None = None,
         readonly_paths: list[str] | None = None,
+        expected_branch: str | None = None,
     ) -> dict[str, Any]:
-        """Inspect diff patch, transactionally cherry-pick onto HEAD with optional verify/readonly gate, or clean up."""
+        """Inspect diff patch, transactionally cherry-pick onto HEAD with optional verify/readonly gate, or clean up.
+        Pass expected_branch with cherry_pick to refuse landing when repo_path's HEAD is on another branch."""
         result = await asyncio.to_thread(
             apply_worktree_changes,
             repo_path=repo_path,
@@ -471,6 +494,7 @@ def create_server(
             worktree_path=worktree_path,
             verify_cmd=verify_cmd,
             readonly_paths=readonly_paths,
+            expected_branch=expected_branch,
         )
         matched = job_store.find_job_by_branch(repo_path, branch)
         task_name = (matched.label or matched.summary or branch) if matched else branch
@@ -517,7 +541,32 @@ def create_server(
     return server
 
 
+def parse_cpu_list(text: str) -> set[int]:
+    """'0-3,8,10-11' -> {0, 1, 2, 3, 8, 10, 11}."""
+    cpus: set[int] = set()
+    for part in text.replace(" ", "").split(","):
+        if not part:
+            continue
+        lo, _, hi = part.partition("-")
+        cpus.update(range(int(lo), int(hi or lo) + 1))
+    if not cpus:
+        raise ValueError(f"empty CPU list: {text!r}")
+    return cpus
+
+
+def apply_process_limits() -> None:
+    """$VFORK_CPUS pins this server, its workers and every shell command they run (all inherit it) to those CPUs;
+    $VFORK_NICE lowers their scheduling priority. Use them to keep workers off cores a measurement is using."""
+    cpus = os.environ.get("VFORK_CPUS", "").strip()
+    if cpus:
+        os.sched_setaffinity(0, parse_cpu_list(cpus))
+    nice = os.environ.get("VFORK_NICE", "").strip()
+    if nice:
+        os.nice(int(nice))
+
+
 def main(argv: list[str] | None = None) -> None:
+    apply_process_limits()
     parser = argparse.ArgumentParser(description="Run the vfork MCP server.")
     parser.add_argument(
         "--transport",

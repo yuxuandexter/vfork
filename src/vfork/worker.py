@@ -40,6 +40,7 @@ from pydantic import BaseModel, Field
 from vfork.models import EffortLevel, UsageSummary, Verdict, WorkerReport, WorkerSpec, estimate_cost_usd
 from vfork.store import JobStore
 from vfork.worktree import (
+    status_snapshot,
     commit_all,
     create_worktree,
     detect_oracle_tampering,
@@ -214,7 +215,7 @@ def build_telemetry_hooks(store: JobStore, job_id: str, workspace_dir: str) -> l
     @pre_tool_call_decide
     def log_tool_start(tool_call: ToolCall) -> HookResult:
         try:
-            store.append_event(job_id, _describe_tool_call(tool_call, workspace_dir))
+            store.append_event(job_id, _describe_tool_call(tool_call, workspace_dir), kind="tool")
         except Exception:  # noqa: BLE001
             pass
         return HookResult(allow=True)
@@ -243,6 +244,7 @@ class AntigravityWorkerBackend:
         location: str,
         store: JobStore | None = None,
         job_id: str | None = None,
+        allow_tools: bool = True,
     ) -> LocalAgentConfig:
         resolved_project = (
             project
@@ -263,7 +265,9 @@ class AntigravityWorkerBackend:
         )
 
         disabled_tools = list(_ALWAYS_DISABLED_TOOLS)
-        if spec.mode == "readonly":
+        if not allow_tools:
+            disabled_tools = list(BuiltinTools)
+        elif spec.mode == "readonly":
             disabled_tools.extend([BuiltinTools.CREATE_FILE, BuiltinTools.EDIT_FILE])
 
         capabilities = CapabilitiesConfig(
@@ -331,6 +335,7 @@ class AntigravityWorkerBackend:
         location: str,
         store: JobStore | None = None,
         job_id: str | None = None,
+        allow_tools: bool = True,
     ) -> BackendOutput:
         config = self.build_config(
             spec=spec,
@@ -341,6 +346,7 @@ class AntigravityWorkerBackend:
             location=location,
             store=store,
             job_id=job_id,
+            allow_tools=allow_tools,
         )
 
         async with Agent(config) as agent:
@@ -470,6 +476,55 @@ async def run_verify_cmd(
     return (proc.returncode if proc.returncode is not None else -1), output
 
 
+SALVAGE_LOG_CHARS = 60_000
+_REPORT_RE = re.compile(r"(?im)^\W*VERDICT\b")
+
+
+def _has_report(text: str) -> bool:
+    return bool(_REPORT_RE.search(text or ""))
+
+
+def _salvage_prompt(brief: str, transcript: str, stop_reason: str) -> str:
+    return (
+        f"You are finishing a worker run that stopped at its budget limit ({stop_reason}) before writing its report.\n\n"
+        f"## Original brief\n{brief.strip()}\n\n"
+        f"## Work log of the stopped run (thoughts and tool calls, newest last; older parts may be cut)\n"
+        f"{transcript[-SALVAGE_LOG_CHARS:]}\n\n"
+        "## Now\nDo not call any tool. Write the final report from this work log only, with the five required "
+        "headings. Start SUMMARY with: 'Budget hit before the run finished.' List under DECISIONS & TRADEOFFS "
+        "what was not finished or not verified."
+    )
+
+
+def _add_usage(a: UsageSummary, b: UsageSummary) -> UsageSummary:
+    prompt = a.prompt_tokens + b.prompt_tokens
+    cached = a.cached_tokens + b.cached_tokens
+    return UsageSummary(
+        prompt_tokens=prompt,
+        cached_tokens=cached,
+        output_tokens=a.output_tokens + b.output_tokens,
+        thought_tokens=a.thought_tokens + b.thought_tokens,
+        total_tokens=a.total_tokens + b.total_tokens,
+        cache_hit_ratio=round(cached / prompt, 4) if prompt > 0 else 0.0,
+    )
+
+
+async def _salvage_report(
+    backend: Any, run_kwargs: dict[str, Any], spec: WorkerSpec, transcript: str, stop_reason: str
+) -> BackendOutput | None:
+    """A run that hits its budget mid-task ends with no text, and the harness will not continue it.
+    One extra call with tools off turns its work log into a report, so the spend is not lost."""
+    small = spec.model_copy(update={"max_model_calls": 3, "max_tool_calls": 1, "max_total_tokens": 400_000})
+    kwargs = {**run_kwargs, "spec": small, "user_prompt": _salvage_prompt(spec.brief, transcript, stop_reason)}
+    if isinstance(backend, AntigravityWorkerBackend):
+        kwargs["allow_tools"] = False
+    try:
+        out = await asyncio.wait_for(backend.run(**kwargs), timeout=300)
+    except Exception:  # noqa: BLE001 - salvage is best effort; the caller reports the original stop
+        return None
+    return out if _has_report(out.text) else None
+
+
 async def run_worker_task(
     spec: WorkerSpec,
     *,
@@ -519,6 +574,8 @@ async def run_worker_task(
         workspace_dir = str(Path(spec.repo_path).resolve())
         if store is not None:
             store.append_event(jid, "Started readonly inspection")
+    # Readonly mode only removes the file-edit tools; shell commands can still write. Snapshot to detect that.
+    readonly_before = status_snapshot(workspace_dir) if spec.mode == "readonly" else None
 
     user_prompt = _build_user_prompt(spec, workspace_dir, artifact_dir)
 
@@ -545,13 +602,23 @@ async def run_worker_task(
         run_kwargs["store"] = store
         run_kwargs["job_id"] = jid
 
+    salvaged = False
     try:
         out = await active_backend.run(**run_kwargs)
         raw_text = out.text
         transcript = out.transcript
         stop_reason = out.stop_reason
         usage = out.usage
+        if stop_reason.startswith("MAX_") and not _has_report(raw_text):
+            if store is not None:
+                store.append_event(jid, f"Budget hit ({stop_reason}); writing the report from the work log", kind="warning")
+            rescue = await _salvage_report(active_backend, run_kwargs, spec, transcript, stop_reason)
+            if rescue is not None:
+                raw_text, salvaged = rescue.text, True
+                usage = _add_usage(usage, rescue.usage)
         verdict, summary, evidence, decisions = parse_worker_output(raw_text)
+        if salvaged and verdict == "PASS":
+            verdict = "ISSUES"  # the run did not finish; never let a salvaged report pass on its own word
         if not raw_text.strip() and stop_reason:
             summary = f"No final report: the worker stopped with {stop_reason} before answering (raise the budget and re-run)."
     except asyncio.TimeoutError:
@@ -570,6 +637,19 @@ async def run_worker_task(
         summary = error
         if store is not None:
             store.append_event(jid, error, kind="error")
+
+    readonly_changes: list[str] = []
+    if readonly_before is not None:
+        after = status_snapshot(workspace_dir)
+        readonly_changes = sorted(after - readonly_before)[:50] if after is not None else []
+        if readonly_changes:
+            # Warning, not BLOCKED: another process may write the same live repo while the worker reads it.
+            if verdict == "PASS":
+                verdict = "ISSUES"
+            if store is not None:
+                store.append_event(
+                    jid, f"Readonly run changed files: {', '.join(c[3:] for c in readonly_changes[:5])}", kind="warning"
+                )
 
     oracle_tampered: list[str] = []
     diff_stat = ""
@@ -641,6 +721,8 @@ async def run_worker_task(
                 f"worktree_branch: {wt_branch}",
                 f"verdict: {verdict}",
                 f"stop_reason: {stop_reason}",
+                f"salvaged: {salvaged}",
+                f"readonly_changes: {readonly_changes}",
                 f"oracle_tampered: {oracle_tampered}",
                 f"verify_exit_code: {verify_exit_code}",
                 f"error: {error}",
@@ -671,4 +753,7 @@ async def run_worker_task(
         usage=usage,
         elapsed_seconds=round(time.monotonic() - t0, 3),
         error=error,
+        stop_reason=stop_reason,
+        salvaged=salvaged,
+        readonly_changes=readonly_changes,
     )

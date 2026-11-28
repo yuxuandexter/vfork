@@ -54,6 +54,9 @@ class WorkerReport(BaseModel):
     usage: UsageSummary = Field(default_factory=UsageSummary)
     elapsed_seconds: float = 0.0
     error: str | None = None
+    stop_reason: str = ""
+    salvaged: bool = False
+    readonly_changes: list[str] = Field(default_factory=list)
 
 
 class BatchResult(BaseModel):

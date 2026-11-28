@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -11,7 +12,10 @@ from typing import Any, Literal
 
 from vfork.models import DecisionRecord, JobRecord
 
-DEFAULT_CACHE_DIR = Path.home() / ".cache" / "vfork"
+def vfork_home() -> Path:
+    """Root of the job database, artifacts and worktrees: $VFORK_HOME, else ~/.cache/vfork.
+    Point it at node-local disk when the home directory is a network filesystem shared by several hosts."""
+    return Path(os.environ.get("VFORK_HOME") or Path.home() / ".cache" / "vfork").expanduser()
 JobKind = Literal["worker", "batch"]
 JobStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 DecisionKind = Literal["success", "warning", "error", "info"]
@@ -75,7 +79,7 @@ _MIGRATION_COLUMNS: list[tuple[str, str]] = [
 
 class JobStore:
     def __init__(self, db_path: Path | None = None) -> None:
-        self.db_path = Path(db_path) if db_path is not None else DEFAULT_CACHE_DIR / "jobs.db"
+        self.db_path = Path(db_path) if db_path is not None else vfork_home() / "jobs.db"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.artifacts_root = self.db_path.parent / "artifacts"
         self.artifacts_root.mkdir(parents=True, exist_ok=True)
@@ -385,6 +389,50 @@ class JobStore:
                     "UPDATE jobs SET last_event = ?, updated_at = ? WHERE job_id = ?",
                     (text, now, job_id),
                 )
+
+    def try_start(self, job_id: str, session_id: str, cap: int, stale_after: float = 1800.0) -> bool:
+        """Atomically move a queued worker to running if its session has fewer than `cap` live running workers.
+        One UPDATE under SQLite's write lock, so concurrent vfork-mcp processes cannot overshoot the cap.
+        Running rows untouched for `stale_after` seconds do not count (their server is gone)."""
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs SET status = 'running', updated_at = ?
+                WHERE job_id = ? AND status = 'queued'
+                  AND (SELECT COUNT(*) FROM jobs
+                       WHERE kind = 'worker' AND status = 'running' AND session_id = ? AND updated_at > ?) < ?
+                """,
+                (now, job_id, session_id, now - stale_after, cap),
+            )
+            return cur.rowcount == 1
+
+    def fail_orphans(self, session_id: str) -> list[str]:
+        """Mark this session's queued/running jobs failed. Called when a session's vfork-mcp starts: only one server
+        runs per session, so anything still marked active belongs to a server that died with its workers."""
+        if not session_id:
+            return []
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            ids = [r["job_id"] for r in conn.execute(
+                "SELECT job_id FROM jobs WHERE session_id = ? AND status IN ('queued', 'running')", (session_id,)
+            ).fetchall()]
+            conn.execute(
+                """UPDATE jobs SET status = 'failed', phase = 'attention', updated_at = ?,
+                       last_event = 'Orphaned: its vfork-mcp server exited', error = 'orphaned'
+                   WHERE session_id = ? AND status IN ('queued', 'running')""",
+                (now, session_id),
+            )
+        return ids
+
+    def count_tool_calls(self, job_id: str) -> int:
+        """Tool calls a worker has made so far, from its telemetry events (live, unlike token usage)."""
+        try:
+            events_file = self.artifact_dir(job_id) / "events.jsonl"
+            with events_file.open(encoding="utf-8", errors="replace") as fh:
+                return sum(1 for line in fh if '"kind": "tool"' in line)
+        except (OSError, ValueError):
+            return 0
 
     def read_events(self, job_id: str, limit: int = 100) -> list[dict[str, Any]]:
         try:

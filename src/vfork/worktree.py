@@ -14,7 +14,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-DEFAULT_WORKTREE_BASE = Path.home() / ".cache" / "vfork" / "worktrees"
+from vfork.store import vfork_home
+
 _REPO_LOCKS_GUARD = threading.Lock()
 _REPO_LOCKS: dict[str, threading.Lock] = {}
 
@@ -27,12 +28,19 @@ def _repo_lock(repo: Path) -> threading.Lock:
             lock = threading.Lock()
             _REPO_LOCKS[key] = lock
         return lock
-_GIT_IDENTITY_ARGS = [
+_FALLBACK_IDENTITY_ARGS = [
     "-c",
     "user.name=vfork",
     "-c",
     "user.email=vfork@local",
 ]
+
+
+def _identity_args(cwd: str | Path) -> list[str]:
+    """Commit as the repository's own configured author; fall back to vfork only when none is configured."""
+    name = _run_git(cwd, ["config", "user.name"], check=False).stdout.strip()
+    email = _run_git(cwd, ["config", "user.email"], check=False).stdout.strip()
+    return [] if name and email else list(_FALLBACK_IDENTITY_ARGS)
 
 
 class WorktreeHandle(BaseModel):
@@ -89,7 +97,7 @@ def create_worktree(
     root = (
         Path(worktree_root).resolve()
         if worktree_root
-        else DEFAULT_WORKTREE_BASE / _repo_slug(repo)
+        else vfork_home() / "worktrees" / _repo_slug(repo)
     )
     root.mkdir(parents=True, exist_ok=True)
     wt_path = root / _sanitize_slug(branch_name)
@@ -167,8 +175,18 @@ def commit_all(worktree_path: str, message: str) -> str | None:
     )
     if _run_git(wt, ["diff", "--cached", "--quiet"], check=False).returncode == 0:
         return None
-    _run_git(wt, [*_GIT_IDENTITY_ARGS, "commit", "-m", message])
+    _run_git(wt, [*_identity_args(wt), "commit", "-m", message])
     return _run_git(wt, ["rev-parse", "HEAD"]).stdout.strip()
+
+
+def status_snapshot(repo_path: str) -> set[str] | None:
+    """`git status --porcelain` lines (tracked changes and untracked files), or None outside a git work tree.
+    Comparing two snapshots shows what a run created or changed; a path already dirty before the run and
+    edited again keeps the same line, so it is not reported."""
+    proc = _run_git(repo_path, ["status", "--porcelain=v1", "--untracked-files=normal"], check=False)
+    if proc.returncode != 0:
+        return None
+    return {line for line in proc.stdout.splitlines() if line.strip()}
 
 
 def get_diff_stat(worktree_path: str, base_ref: str) -> str:
@@ -244,6 +262,7 @@ def apply_worktree_changes(
     verify_cmd: str | None = None,
     readonly_paths: Sequence[str] | None = None,
     verify_timeout_seconds: float = 180.0,
+    expected_branch: str | None = None,
 ) -> dict[str, Any]:
     repo = Path(repo_path).resolve()
 
@@ -259,6 +278,11 @@ def apply_worktree_changes(
 
     if action == "cherry_pick":
         with _repo_lock(repo):
+            current = _run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+            if expected_branch and current != expected_branch:
+                raise RuntimeError(
+                    f"Refusing cherry_pick: {repo} is on {current!r}, expected {expected_branch!r}."
+                )
             dirty = _run_git(repo, ["status", "--porcelain", "--untracked-files=no"]).stdout.strip()
             if dirty:
                 raise RuntimeError(
@@ -279,7 +303,7 @@ def apply_worktree_changes(
             baseline_hashes = (
                 snapshot_readonly_hashes(str(repo), protected) if protected else {}
             )
-            proc = _run_git(repo, [*_GIT_IDENTITY_ARGS, "cherry-pick", *commits], check=False)
+            proc = _run_git(repo, [*_identity_args(repo), "cherry-pick", *commits], check=False)
             if proc.returncode != 0:
                 _run_git(repo, ["cherry-pick", "--abort"], check=False)
                 err = (proc.stderr or proc.stdout).strip()
@@ -326,6 +350,7 @@ def apply_worktree_changes(
                 "landed": True,
                 "applied_commits": commits,
                 "head": _run_git(repo, ["rev-parse", "HEAD"]).stdout.strip(),
+                "target_branch": current,
             }
             if verify_cmd:
                 result["verify_exit_code"] = verify_exit_code

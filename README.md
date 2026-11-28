@@ -1,4 +1,4 @@
-# vfork (v0.110)
+# vfork (v0.111)
 
 `pstack` skills + a 5-tool MCP server + minimal human task-card board (`vfork-board`) routing subagents to isolated git worktrees on GCP Vertex AI (`gemini-4-neon` / `gemini-4-hydrogen`, native `google-antigravity` harness, 1P GCP credits only).
 
@@ -13,7 +13,7 @@ python3 -m venv .venv && .venv/bin/pip install .
 
 Restart Antigravity App or Claude Code. Verify wiring anytime with `./scripts/install.sh --status`.
 
-Launch the minimalist human monitoring board anytime (aggregates all clients/repos via `~/.cache/vfork/jobs.db`):
+Launch the minimalist human monitoring board anytime (aggregates all clients/repos via `$VFORK_HOME/jobs.db`, default `~/.cache/vfork`):
 
 ```bash
 .venv/bin/vfork-board --open   # http://127.0.0.1:4109
@@ -44,3 +44,14 @@ Use the `vfork` MCP server for all subagent work instead of built-in subagents, 
 ## Daily commands
 
 `/poteto-mode <task>` · `/arena <design>` · `/swarm <slices>` · `/interrogate <diff>` · `/how <question>`
+
+## Operating notes (from the first live use)
+
+- **Restart running clients after install.** A Claude Code session loads MCP servers when it starts; a session that was already running does not pick up `vfork` (skills do hot-reload). `--client both` also writes Antigravity's `~/.gemini/config/mcp_config.json`, which every Antigravity/agy run reads; use `--client claude` to leave it alone.
+- **Budgets.** `max_total_tokens` counts the full context of every model call, cached tokens included, so a read-heavy `xhigh` worker spends 1-4M tokens. Defaults are 2M tokens, 100 model calls, 200 tool calls and 1200 s; pass larger values for long audits. A worker that hits a limit before answering gets one salvage call (tools off) that writes the report from its work log; such a report is at most `ISSUES`, and its card says `Budget hit`. Check `stop_reason` in the report or in `worker.log`.
+- **Running cap.** At most `$VFORK_MAX_RUNNING` (default 12) workers run at once per Claude Code session, across all batches and calls; the rest wait as `queued`. When a session's `vfork-mcp` starts, it marks that session's leftover active jobs `failed` (orphaned by the previous server).
+- **CPU use.** Workers run their shell commands on the host. Set `VFORK_CPUS` (e.g. `0-31`) and `VFORK_NICE` (e.g. `10`) in the MCP server's `env` to keep workers and everything they start off the cores a measurement uses.
+- **Where state lives.** `$VFORK_HOME` (default `~/.cache/vfork`) holds `jobs.db`, per-job artifacts (`brief.txt` and `spec.json` from the start, `events.jsonl`, `worker.log`) and worktrees. The database is SQLite in WAL mode: on a network home directory, keep every `vfork` user of one database on one host, or point `VFORK_HOME` at local disk.
+- **Readonly is not a sandbox.** `mode="readonly"` removes the file-edit tools, but shell commands can still write. `vfork` compares `git status` before and after and reports new changes in `readonly_changes` (verdict at most `ISSUES`); a path that was already dirty is not re-reported.
+- **Landing.** Worker commits and cherry-picks use the repository's configured author (fallback `vfork <vfork@local>`). `apply_worktree(action="cherry_pick", expected_branch="...")` refuses to land when `repo_path` is on another branch; land only on idle branches, never on a tree a running job imports from.
+- **Board sessions.** Jobs record the Claude Code session that ran them (`$VFORK_SESSION_ID` overrides). Name the tabs in `<VFORK_HOME>/sessions.json`: `{"sessions": [{"id": "<session id>", "label": "...", "repos": ["/path/prefix"]}]}`; `repos` attributes jobs without a session id. Running cards show tool calls so far against the budget.

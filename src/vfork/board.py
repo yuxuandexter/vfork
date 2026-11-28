@@ -197,6 +197,16 @@ def session_info(session_id: str, label: str) -> dict[str, Any]:
     return info
 
 
+def _progress(store: JobStore, rec: JobRecord) -> str:
+    """Live progress of a running worker: tool calls so far against its budget (token usage is only known at the end)."""
+    calls = store.count_tool_calls(rec.job_id)
+    try:
+        cap = json.loads((store.artifact_dir(rec.job_id) / "spec.json").read_text(encoding="utf-8")).get("max_tool_calls")
+    except (OSError, ValueError, json.JSONDecodeError):
+        cap = None
+    return f"{calls}/{cap} tool calls" if cap else f"{calls} tool calls"
+
+
 def _snapshot(
     store: JobStore,
     repo_filter: str | None = None,
@@ -210,6 +220,7 @@ def _snapshot(
     cards = []
     for w in workers:
         card = _card_payload(w, now)
+        card["progress"] = _progress(store, w) if w.status == "running" else ""
         card["session"] = assign_session(w, sessions_cfg)
         card["session_label"] = labels.get(card["session"], "Other" if card["session"] == OTHER_SESSION else card["session"][:8])
         cards.append(card)
@@ -678,7 +689,7 @@ _BOARD_HTML = """<!DOCTYPE html>
       return `<article class="card ${t.col==='attention'?'alert':''}" onclick="openTask('${esc(t.id)}')">
         <div class="card-title">${esc(t.title)}</div>
         <div class="card-status ${cls}">${esc(t.status_line)}</div>
-        <div class="card-foot"><span class="mono">${esc(t.model)} · ${esc(t.effort)}</span><span>${fmtSec(t.elapsed)}</span></div>
+        <div class="card-foot"><span class="mono">${esc(t.model)} · ${esc(t.effort)}</span><span>${t.progress ? esc(t.progress) + " · " : ""}${fmtSec(t.elapsed)}</span></div>
       </article>`;
     }
 
