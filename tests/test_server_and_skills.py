@@ -708,3 +708,77 @@ def test_v0111_budgets_prompt_cache_order_offline_clamping_and_compaction(
     assert report.verdict == "BLOCKED"
     assert report.stop_reason == "MAX_TOTAL_TOKENS_EXCEEDED"
     assert report.error is not None and "Budget exhausted" in report.error
+
+
+def test_job_status_stops_one_worker_of_a_batch_and_the_rest_finish(
+    temp_git_repo: Path, temp_store: JobStore
+) -> None:
+    async def _run() -> None:
+        server = create_server(store=temp_store, runner=MockWorkerBackend(delay_seconds=1.0), session_id="s-cancel")
+        launch = await _call_tool(
+            server,
+            "run_batch",
+            {
+                "workers": [
+                    {"brief": "slow-0", "repo_path": str(temp_git_repo), "mode": "readonly", "label": "one"},
+                    {"brief": "slow-1", "repo_path": str(temp_git_repo), "mode": "readonly", "label": "two"},
+                ],
+                "max_concurrency": 2,
+                "async_run": True,
+            },
+        )
+        batch_id = launch["job_id"]
+        await asyncio.sleep(0.2)
+        stopped = await _call_tool(server, "job_status", {"job_id": f"{batch_id}-w0", "cancel": True})
+        assert stopped["cancelled"] is True
+        for _ in range(100):
+            status = await _call_tool(server, "job_status", {"job_id": batch_id})
+            if status["status"] != "running":
+                break
+            await asyncio.sleep(0.05)
+        assert status["status"] == "completed"
+        assert temp_store.get_job(f"{batch_id}-w0").status == "cancelled"
+        other = temp_store.get_job(f"{batch_id}-w1")
+        assert other.status == "completed" and other.summary.startswith("[PASS]")
+
+    asyncio.run(_run())
+
+
+def test_third_failed_round_of_a_task_asks_the_worker_to_test_the_premise(
+    temp_git_repo: Path, temp_store: JobStore
+) -> None:
+    async def _run() -> None:
+        for job_id, label, summary in [
+            ("wk-old-1", "fix-x", "[ISSUES] gate still red"),
+            ("wk-old-2", "fix-x-r2", "[ISSUES] gate still red"),
+            ("wk-other", "fix-y", "[ISSUES] one miss only"),
+            ("wk-foreign", "fix-y-r2", "[ISSUES] other session"),
+        ]:
+            temp_store.create_job(
+                job_id, "worker", str(temp_git_repo), status="completed", summary=summary, label=label,
+                session_id="s-other" if job_id == "wk-foreign" else "s-premise",
+            )
+        backend = MockWorkerBackend()
+        server = create_server(store=temp_store, runner=backend, session_id="s-premise")
+        third = await _call_tool(
+            server, "run_worker", {"brief": "fix it", "repo_path": str(temp_git_repo), "label": "fix-x-r3"}
+        )
+        assert "fix-x, fix-x-r2" in third["note"]
+        assert "NOTE FROM VFORK" in backend.calls[-1]["brief"]
+        assert backend.calls[-1]["brief"].startswith("fix it")
+
+        second = await _call_tool(
+            server, "run_worker", {"brief": "fix y", "repo_path": str(temp_git_repo), "label": "fix-y-r2"}
+        )
+        assert "note" not in second
+        assert "NOTE FROM VFORK" not in backend.calls[-1]["brief"]
+
+        batch = await _call_tool(
+            server,
+            "run_batch",
+            {"workers": [{"brief": "again", "repo_path": str(temp_git_repo), "label": "fix-x-r4"}]},
+        )
+        assert list(batch["notes"]) == [f"{batch['job_id']}-w0"]
+        assert "NOTE FROM VFORK" in backend.calls[-1]["brief"]
+
+    asyncio.run(_run())

@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import subprocess
 import uuid
 from collections.abc import Awaitable, Callable
@@ -33,6 +34,9 @@ from vfork.models import (
 from vfork.store import JobStore
 from vfork.worker import WorkerBackend, run_worker_task
 from vfork.worktree import apply_worktree_changes
+
+# Fix rounds of one task share a label and add -r2, -r3, ... (optionally a letter: -r5b).
+_ROUND_SUFFIX = re.compile(r"-r\d+[a-z]?$")
 
 
 async def _invoke_runner(
@@ -139,6 +143,21 @@ def create_server(
             backend=backend,
         )
 
+    def _premise_check(spec: WorkerSpec) -> tuple[WorkerSpec, str | None]:
+        """Third round of a task whose earlier rounds failed: ask the worker to test the shared premise first."""
+        family = _ROUND_SUFFIX.sub("", spec.label.strip())
+        if not family or not owner_session:
+            return spec, None
+        failed = job_store.failed_rounds(owner_session, family, _ROUND_SUFFIX)
+        if len(failed) < 2:
+            return spec, None
+        note = (
+            f"Rounds {', '.join(failed[-4:])} of this task did not pass. Before another fix, write down the premise those "
+            "rounds shared and test it directly (principle-attack-the-premise); if the test refutes it, change direction "
+            "and say so in the report instead of patching again."
+        )
+        return spec.model_copy(update={"brief": f"{spec.brief.rstrip()}\n\nNOTE FROM VFORK: {note}"}), note
+
     def _spawn_background(job_id: str, coro: Awaitable[Any]) -> dict[str, str]:
         task = asyncio.create_task(coro, name=f"vfork-{job_id}")
         active_tasks[job_id] = task
@@ -224,6 +243,7 @@ def create_server(
             continue_from=continue_from,
             size=size,
         )
+        spec, premise_note = _premise_check(spec)
         job_id = f"wk-{uuid.uuid4().hex[:10]}"
         title = label or brief.strip().splitlines()[0][:80]
         job_store.create_job(
@@ -240,6 +260,8 @@ def create_server(
             last_event="Queued...",
             session_id=owner_session,
         )
+        if premise_note:
+            job_store.append_event(job_id, f"Premise check requested: {premise_note}")
 
         async def _execute() -> dict[str, Any]:
             try:
@@ -284,9 +306,14 @@ def create_server(
                 raise
 
         if async_run:
-            return _spawn_background(job_id, _execute())
+            launched: dict[str, Any] = _spawn_background(job_id, _execute())
+            if premise_note:
+                launched["note"] = premise_note
+            return launched
         result = await _execute()
         job_store.mark_seen(job_id)  # returned straight to the caller
+        if premise_note:
+            result["note"] = premise_note
         return result
 
     @server.tool()
@@ -295,11 +322,16 @@ def create_server(
         max_concurrency: int = 12,
         async_run: bool = False,
     ) -> dict[str, Any]:
-        """Fan out up to 12+ independent worker specs concurrently (each with its own model & effort)."""
+        """Fan out up to 12+ independent worker specs concurrently (each with its own model & effort).
+
+        Label fix rounds of one task <label>, <label>-r2, <label>-r3: from the third round after two failed ones, vfork
+        adds a premise check to the brief and returns it under "notes" (run_worker: "note")."""
         if not workers:
             raise ValueError("workers list must not be empty")
-        specs = [WorkerSpec.model_validate(item) for item in workers]
+        checked = [_premise_check(WorkerSpec.model_validate(item)) for item in workers]
+        specs = [spec for spec, _ in checked]
         job_id = f"batch-{uuid.uuid4().hex[:10]}"
+        premise_notes = {f"{job_id}-w{i}": note for i, (_, note) in enumerate(checked) if note}
         repo_path = specs[0].repo_path
         job_store.create_job(
             job_id,
@@ -334,11 +366,37 @@ def create_server(
                     last_event="Queued in batch...",
                     session_id=owner_session,
                 )
+                if sub_id in premise_notes:
+                    job_store.append_event(sub_id, f"Premise check requested: {premise_notes[sub_id]}")
                 async with sem:
+                    child: asyncio.Task[WorkerReport] | None = None
                     try:
                         await _claim_slot(sub_id)
-                        report = await _run_one(spec, job_id=sub_id)
+                        # Own task per worker, so job_status can stop this one worker and the rest of the batch goes on.
+                        child = asyncio.create_task(_run_one(spec, job_id=sub_id), name=f"vfork-{sub_id}")
+                        active_tasks[sub_id] = child
+                        child.add_done_callback(lambda _t, jid=sub_id: active_tasks.pop(jid, None))
+                        report = await child
                     except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        batch_stopping = current is not None and current.cancelling() > 0
+                        if not batch_stopping and (child is None or child.cancelled()):
+                            # Only this worker was stopped (job_status on its id, running or still queued).
+                            job_store.update_job(
+                                sub_id,
+                                status="cancelled",
+                                phase="attention",
+                                last_event="Stopped via job_status",
+                                error="Cancelled via job_status",
+                            )
+                            return WorkerReport(
+                                job_id=sub_id,
+                                label=title,
+                                verdict="BLOCKED",
+                                summary="Cancelled via job_status before it finished.",
+                                stop_reason="CANCELLED",
+                                error="Cancelled via job_status",
+                            )
                         job_store.update_job(
                             sub_id,
                             status="cancelled",
@@ -398,6 +456,8 @@ def create_server(
                 )
                 branches = [r.worktree_branch for r in reports if r.worktree_branch]
                 payload = result.model_dump()
+                if premise_notes:
+                    payload["notes"] = premise_notes
                 job_store.update_job(
                     job_id,
                     status="completed",
@@ -432,7 +492,10 @@ def create_server(
                 raise
 
         if async_run:
-            return _spawn_background(job_id, _execute())
+            launched: dict[str, Any] = _spawn_background(job_id, _execute())
+            if premise_notes:
+                launched["notes"] = premise_notes
+            return launched
         result = await _execute()
         job_store.mark_seen(job_id)  # returned straight to the caller
         return result
@@ -444,7 +507,8 @@ def create_server(
         cancel: bool = False,
         resolve: str | None = None,
     ) -> dict[str, Any]:
-        """Inspect status of one job, list recent jobs, or cancel an active async job.
+        """Inspect status of one job, list recent jobs, or cancel an active async job (a batch id stops the whole batch;
+        a worker id such as <batch>-w2 stops only that worker and the rest of the batch goes on).
 
         resolve="<one line>": close a failed, stopped or stuck job you have dealt with (for example "re-dispatched as
         <id>", "moved to a tmux chain", "result accepted"). The monitoring board then stops asking the user about it.

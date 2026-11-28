@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -301,6 +302,26 @@ class JobStore:
                 params,
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
+
+    def failed_rounds(self, session_id: str, family: str, pattern: re.Pattern[str]) -> list[str]:
+        """Labels of this session's workers in one task family (``family`` or ``family-r<N>``) that did not pass."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT label, status, summary FROM jobs
+                WHERE session_id = ? AND kind = 'worker' AND (label = ? OR label LIKE ?)
+                ORDER BY created_at
+                """,
+                (session_id, family, f"{family}-r%"),
+            ).fetchall()
+        failed: list[str] = []
+        for row in rows:
+            if pattern.sub("", row["label"]) != family:
+                continue
+            summary = row["summary"] or ""
+            if row["status"] == "failed" or summary.startswith(("[ISSUES]", "[BLOCKED]")):
+                failed.append(row["label"])
+        return failed
 
     def find_job_by_branch(self, repo_path: str, branch: str) -> JobRecord | None:
         resolved = str(Path(repo_path).resolve())
