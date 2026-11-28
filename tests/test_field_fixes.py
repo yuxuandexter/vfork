@@ -192,3 +192,32 @@ def test_board_shows_live_tool_call_progress(temp_store: JobStore) -> None:
     temp_store.append_event("live", "Created isolated worktree vfork/live")
     card = next(t for t in board._snapshot(temp_store)["tasks"] if t["id"] == "live")
     assert card["progress"] == "2/200 tool calls"
+
+
+def test_wrap_up_hook_denies_tools_near_the_time_limit_and_tool_budget(temp_store: JobStore) -> None:
+    from google.antigravity.types import ToolCall
+
+    from vfork.worker import build_wrap_up_hook, wrap_up_margin
+
+    now = {"t": 1000.0}
+    temp_store.create_job("wrap", "worker", "/r", status="running")
+    hook = build_wrap_up_hook(deadline=1100.0, max_tool_calls=40, store=temp_store, job_id="wrap", clock=lambda: now["t"])
+    call = ToolCall(name="run_command", args={"command": "ls"})
+
+    def decide(h):
+        r = h(call)
+        return asyncio.run(r) if asyncio.iscoroutine(r) else r
+
+    assert decide(hook).allow  # well before the deadline
+    now["t"] = 1100.0
+    res = decide(hook)
+    assert not res.allow and "time limit" in res.message and "final report" in res.message
+    decide(hook)
+    assert [e["text"] for e in temp_store.read_events("wrap") if e["kind"] == "warning"] == [
+        "Near the time limit; asked the worker to write its report"]  # logged once
+
+    budget = build_wrap_up_hook(deadline=10**12, max_tool_calls=10, clock=lambda: 0.0)
+    results = [decide(budget).allow for _ in range(10)]
+    assert results == [True] * 8 + [False, False]  # last 2 calls held back for the report
+
+    assert wrap_up_margin(1800) == 270 and wrap_up_margin(600) == 90 and wrap_up_margin(40) == 12

@@ -211,6 +211,50 @@ def _describe_tool_call(tool_call: ToolCall, workspace_dir: str) -> str:
     return f"Tool {name}"
 
 
+WRAP_UP_MESSAGE = (
+    "Stop: this worker is close to its {why}. Do not call any more tools. Write your final report now, with the "
+    "five required headings, from what you have found so far; list what is unfinished under DECISIONS & TRADEOFFS."
+)
+
+
+def wrap_up_margin(timeout_seconds: float) -> float:
+    """Time kept back for the final report: 15% of the limit (at least 90 s), never more than 30% of it."""
+    return min(max(90.0, 0.15 * timeout_seconds), 0.3 * timeout_seconds)
+
+
+def build_wrap_up_hook(
+    *,
+    deadline: float,
+    max_tool_calls: int,
+    store: JobStore | None = None,
+    job_id: str | None = None,
+    clock: Any = time.time,
+) -> Any:
+    """Deny tool calls once the run nears its time limit or tool-call budget, telling the model to report.
+    A run that is cut off by the hard timeout or a budget limit mid-task returns nothing; this makes it answer first."""
+    state = {"calls": 0, "told": False}
+    reserve = max(2, max_tool_calls // 20)
+
+    @pre_tool_call_decide
+    def wrap_up(tool_call: ToolCall) -> HookResult:
+        state["calls"] += 1
+        if clock() >= deadline:
+            why = "time limit"
+        elif state["calls"] > max_tool_calls - reserve:
+            why = "tool-call budget"
+        else:
+            return HookResult(allow=True)
+        if not state["told"] and store is not None and job_id:
+            try:
+                store.append_event(job_id, f"Near the {why}; asked the worker to write its report", kind="warning")
+            except Exception:  # noqa: BLE001
+                pass
+        state["told"] = True
+        return HookResult(allow=False, message=WRAP_UP_MESSAGE.format(why=why))
+
+    return wrap_up
+
+
 def build_telemetry_hooks(store: JobStore, job_id: str, workspace_dir: str) -> list[Any]:
     @pre_tool_call_decide
     def log_tool_start(tool_call: ToolCall) -> HookResult:
@@ -296,6 +340,13 @@ class AntigravityWorkerBackend:
         hooks: list[Any] = []
         if spec.mode == "worktree" and readonly_paths:
             hooks.append(build_readonly_guard_hook(workspace_dir, readonly_paths))
+        if allow_tools:
+            hooks.append(build_wrap_up_hook(
+                deadline=time.time() + spec.timeout_seconds - wrap_up_margin(spec.timeout_seconds),
+                max_tool_calls=spec.max_tool_calls,
+                store=store,
+                job_id=job_id,
+            ))
         if store is not None and job_id:
             hooks.extend(build_telemetry_hooks(store, job_id, workspace_dir))
 
