@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from vfork.worktree import (
     WorktreeHandle,
@@ -251,3 +254,95 @@ def test_apply_worktree_cleanup_and_remove_worktree(
     )
     assert not wt_dir_2.exists()
     assert _git(temp_git_repo, "branch", "--list", branch_remove) == ""
+
+
+def test_cherry_pick_merge_gate_rolls_back_on_semantic_verify_failure(
+    temp_git_repo: Path, tmp_path: Path
+) -> None:
+    """Landing two independently-valid branches that break when combined must roll back cleanly."""
+    wt_root = tmp_path / "worktrees"
+    base_sha = _git(temp_git_repo, "rev-parse", "HEAD")
+
+    # Branch A introduces a new helper and updates compute().
+    wt_a = create_worktree(str(temp_git_repo), "exp/branch-a", base_ref=base_sha, worktree_root=str(wt_root))
+    (Path(wt_a.path) / "app.py").write_text(
+        (Path(wt_a.path) / "app.py").read_text(encoding="utf-8").replace("MULTIPLIER = 1.0", "MULTIPLIER = 2.0"),
+        encoding="utf-8",
+    )
+    commit_all(wt_a.path, "feat: branch A raises multiplier")
+
+    # Branch B adds a separate module that breaks the oracle test when combined via an import hook.
+    wt_b = create_worktree(str(temp_git_repo), "exp/branch-b", base_ref=base_sha, worktree_root=str(wt_root))
+    (Path(wt_b.path) / "conflict_check.py").write_text(
+        "import app\nassert app.MULTIPLIER == 1.0, 'semantic conflict with moved HEAD'\n",
+        encoding="utf-8",
+    )
+    commit_all(wt_b.path, "feat: branch B assumes MULTIPLIER == 1.0")
+
+    verify_cmd = f"{sys.executable} tests/test_app.py && {sys.executable} -c \"import pathlib, runpy; p = pathlib.Path('conflict_check.py'); runpy.run_path(str(p)) if p.exists() else None\""
+
+    # Landing A succeeds and passes the merge gate.
+    res_a = apply_worktree_changes(
+        str(temp_git_repo),
+        "exp/branch-a",
+        "cherry_pick",
+        verify_cmd=verify_cmd,
+        readonly_paths=["tests"],
+    )
+    assert res_a["landed"] is True
+    assert res_a["verify_exit_code"] == 0
+    head_after_a = res_a["head"]
+    assert head_after_a != base_sha
+
+    # Landing B has zero git text conflicts, but fails the post-land verify gate -> atomic rollback!
+    res_b = apply_worktree_changes(
+        str(temp_git_repo),
+        "exp/branch-b",
+        "cherry_pick",
+        verify_cmd=verify_cmd,
+        readonly_paths=["tests"],
+    )
+    assert res_b["landed"] is False
+    assert res_b["reason"] == "verify_failed"
+    assert res_b["verify_exit_code"] != 0
+    assert "semantic conflict" in res_b["verify_output_tail"]
+    assert res_b["head"] == head_after_a
+    assert _git(temp_git_repo, "rev-parse", "HEAD") == head_after_a
+    assert not (temp_git_repo / "conflict_check.py").exists()
+
+    remove_worktree(str(temp_git_repo), wt_a.path, branch="exp/branch-a", delete_branch=True)
+    remove_worktree(str(temp_git_repo), wt_b.path, branch="exp/branch-b", delete_branch=True)
+
+
+def test_cherry_pick_merge_gate_rolls_back_on_readonly_tampering_and_dirty_tree(
+    temp_git_repo: Path, tmp_path: Path
+) -> None:
+    wt_root = tmp_path / "worktrees"
+    base_sha = _git(temp_git_repo, "rev-parse", "HEAD")
+    wt = create_worktree(str(temp_git_repo), "exp/tamper-oracle", base_ref=base_sha, worktree_root=str(wt_root))
+    (Path(wt.path) / "tests" / "test_app.py").write_text("print('WEAKENED')\n", encoding="utf-8")
+    commit_all(wt.path, "bad: tamper readonly test")
+
+    # 1. Dirty main working tree must be refused before attempting cherry-pick.
+    app_path = temp_git_repo / "app.py"
+    original_app = app_path.read_text(encoding="utf-8")
+    app_path.write_text(original_app + "\n# local dirty edit\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="dirty working tree"):
+        apply_worktree_changes(str(temp_git_repo), "exp/tamper-oracle", "cherry_pick")
+    app_path.write_text(original_app, encoding="utf-8")
+
+    # 2. Clean tree + readonly_paths gate rolls back tampered commit atomically.
+    res = apply_worktree_changes(
+        str(temp_git_repo),
+        "exp/tamper-oracle",
+        "cherry_pick",
+        readonly_paths=["tests"],
+    )
+    assert res["landed"] is False
+    assert res["reason"] == "oracle_tampered"
+    assert res["oracle_tampered"] == ["tests/test_app.py"]
+    assert res["head"] == base_sha
+    assert _git(temp_git_repo, "rev-parse", "HEAD") == base_sha
+    assert "WEAKENED" not in (temp_git_repo / "tests" / "test_app.py").read_text(encoding="utf-8")
+
+    remove_worktree(str(temp_git_repo), wt.path, branch="exp/tamper-oracle", delete_branch=True)

@@ -99,6 +99,7 @@ def create_server(
         max_tool_calls: int = 80,
         max_total_tokens: int = 400_000,
         timeout_seconds: float = 600.0,
+        sandbox: bool = False,
         label: str = "",
         async_run: bool = False,
     ) -> dict[str, Any]:
@@ -116,6 +117,7 @@ def create_server(
             max_tool_calls=max_tool_calls,
             max_total_tokens=max_total_tokens,
             timeout_seconds=timeout_seconds,
+            sandbox=sandbox,
             label=label,
         )
         job_id = f"wk-{uuid.uuid4().hex[:10]}"
@@ -177,12 +179,19 @@ def create_server(
 
             try:
                 reports = list(await asyncio.gather(*[_bounded(i, s) for i, s in enumerate(specs)]))
+                total_tokens = sum(r.usage.total_tokens for r in reports)
+                cached_tokens = sum(r.usage.cached_tokens for r in reports)
+                prompt_tokens = sum(r.usage.prompt_tokens for r in reports)
+                avg_cache_hit = round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0
                 result = BatchResult(
                     job_id=job_id,
                     total=len(reports),
                     passed=sum(1 for r in reports if r.verdict == "PASS"),
                     issues=sum(1 for r in reports if r.verdict == "ISSUES"),
                     blocked=sum(1 for r in reports if r.verdict == "BLOCKED"),
+                    total_tokens=total_tokens,
+                    cached_tokens=cached_tokens,
+                    avg_cache_hit_ratio=avg_cache_hit,
                     reports=reports,
                 )
                 branches = [r.worktree_branch for r in reports if r.worktree_branch]
@@ -208,12 +217,35 @@ def create_server(
         return await _execute()
 
     @server.tool()
-    async def job_status(job_id: str | None = None, limit: int = 20) -> dict[str, Any]:
-        """Inspect status of one job or list recent jobs from the SQLite store."""
+    async def job_status(
+        job_id: str | None = None,
+        limit: int = 20,
+        cancel: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect status of one job, list recent jobs, or cancel an active async job."""
         if job_id is not None:
             rec = job_store.get_job(job_id)
             if rec is None:
                 return {"error": f"Job not found: {job_id}"}
+            if cancel:
+                task = active_tasks.get(job_id)
+                if task is not None and not task.done():
+                    task.cancel()
+                    rec = job_store.update_job(
+                        job_id,
+                        status="cancelled",
+                        error="Cancelled via job_status",
+                    )
+                    data = rec.model_dump(exclude={"result_json"})
+                    data["has_result"] = rec.result_json is not None
+                    data["active"] = False
+                    data["cancelled"] = True
+                    return data
+                data = rec.model_dump(exclude={"result_json"})
+                data["has_result"] = rec.result_json is not None
+                data["active"] = False
+                data["cancelled"] = False
+                return data
             data = rec.model_dump(exclude={"result_json"})
             data["has_result"] = rec.result_json is not None
             data["active"] = job_id in active_tasks
@@ -267,13 +299,18 @@ def create_server(
         branch: str,
         action: Literal["patch", "cherry_pick", "cleanup"] = "patch",
         worktree_path: str | None = None,
+        verify_cmd: str | None = None,
+        readonly_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Inspect diff patch, cherry-pick commits onto HEAD, or clean up a worker branch/worktree."""
-        return apply_worktree_changes(
+        """Inspect diff patch, transactionally cherry-pick onto HEAD with optional verify/readonly gate, or clean up."""
+        return await asyncio.to_thread(
+            apply_worktree_changes,
             repo_path=repo_path,
             branch=branch,
             action=action,
             worktree_path=worktree_path,
+            verify_cmd=verify_cmd,
+            readonly_paths=readonly_paths,
         )
 
     server._vfork_store = job_store

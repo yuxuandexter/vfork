@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -212,11 +213,37 @@ def remove_worktree(
             _run_git(repo, ["branch", "-D", branch], check=False)
 
 
+def _run_gate_verify_cmd(
+    cwd: Path,
+    verify_cmd: str,
+    timeout_seconds: float = 180.0,
+) -> tuple[int, str]:
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    try:
+        proc = subprocess.run(
+            verify_cmd,
+            shell=True,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout_seconds,
+        )
+        return proc.returncode, proc.stdout or ""
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", errors="replace") if exc.stdout else "")
+        return -1, f"{out}\nCommand timed out after {timeout_seconds}s: {verify_cmd}".strip()
+
+
 def apply_worktree_changes(
     repo_path: str,
     branch: str,
     action: Literal["patch", "cherry_pick", "cleanup"],
     worktree_path: str | None = None,
+    verify_cmd: str | None = None,
+    readonly_paths: Sequence[str] | None = None,
+    verify_timeout_seconds: float = 180.0,
 ) -> dict[str, Any]:
     repo = Path(repo_path).resolve()
 
@@ -231,26 +258,79 @@ def apply_worktree_changes(
         }
 
     if action == "cherry_pick":
-        commits_raw = _run_git(repo, ["rev-list", "--reverse", f"HEAD..{branch}"]).stdout.strip()
-        commits = [c for c in commits_raw.splitlines() if c]
-        if not commits:
-            return {
+        with _repo_lock(repo):
+            dirty = _run_git(repo, ["status", "--porcelain", "--untracked-files=no"]).stdout.strip()
+            if dirty:
+                raise RuntimeError(
+                    "Refusing cherry_pick on dirty working tree; commit or stash tracked edits first."
+                )
+            prev_head = _run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+            commits_raw = _run_git(repo, ["rev-list", "--reverse", f"HEAD..{branch}"]).stdout.strip()
+            commits = [c for c in commits_raw.splitlines() if c]
+            if not commits:
+                return {
+                    "action": "cherry_pick",
+                    "branch": branch,
+                    "landed": True,
+                    "applied_commits": [],
+                    "head": prev_head,
+                }
+            protected = list(readonly_paths or [])
+            baseline_hashes = (
+                snapshot_readonly_hashes(str(repo), protected) if protected else {}
+            )
+            proc = _run_git(repo, [*_GIT_IDENTITY_ARGS, "cherry-pick", *commits], check=False)
+            if proc.returncode != 0:
+                _run_git(repo, ["cherry-pick", "--abort"], check=False)
+                err = (proc.stderr or proc.stdout).strip()
+                raise RuntimeError(f"cherry-pick failed for branch {branch!r}: {err}")
+
+            if protected:
+                tampered = detect_oracle_tampering(str(repo), baseline_hashes, protected)
+                if tampered:
+                    _run_git(repo, ["reset", "--hard", prev_head])
+                    return {
+                        "action": "cherry_pick",
+                        "branch": branch,
+                        "landed": False,
+                        "reason": "oracle_tampered",
+                        "oracle_tampered": tampered,
+                        "applied_commits": [],
+                        "head": prev_head,
+                    }
+
+            verify_exit_code: int | None = None
+            verify_output = ""
+            if verify_cmd:
+                verify_exit_code, verify_output = _run_gate_verify_cmd(
+                    repo,
+                    verify_cmd,
+                    timeout_seconds=verify_timeout_seconds,
+                )
+                if verify_exit_code != 0:
+                    _run_git(repo, ["reset", "--hard", prev_head])
+                    return {
+                        "action": "cherry_pick",
+                        "branch": branch,
+                        "landed": False,
+                        "reason": "verify_failed",
+                        "verify_exit_code": verify_exit_code,
+                        "verify_output_tail": verify_output[-4000:],
+                        "applied_commits": [],
+                        "head": prev_head,
+                    }
+
+            result: dict[str, Any] = {
                 "action": "cherry_pick",
                 "branch": branch,
-                "applied_commits": [],
+                "landed": True,
+                "applied_commits": commits,
                 "head": _run_git(repo, ["rev-parse", "HEAD"]).stdout.strip(),
             }
-        proc = _run_git(repo, [*_GIT_IDENTITY_ARGS, "cherry-pick", *commits], check=False)
-        if proc.returncode != 0:
-            _run_git(repo, ["cherry-pick", "--abort"], check=False)
-            err = (proc.stderr or proc.stdout).strip()
-            raise RuntimeError(f"cherry-pick failed for branch {branch!r}: {err}")
-        return {
-            "action": "cherry_pick",
-            "branch": branch,
-            "applied_commits": commits,
-            "head": _run_git(repo, ["rev-parse", "HEAD"]).stdout.strip(),
-        }
+            if verify_cmd:
+                result["verify_exit_code"] = verify_exit_code
+                result["verify_output_tail"] = verify_output[-4000:]
+            return result
 
     if action == "cleanup":
         wt_to_remove = worktree_path or _find_worktree_for_branch(repo, branch)

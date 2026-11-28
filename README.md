@@ -1,4 +1,4 @@
-# vfork (v0.108)
+# vfork (v0.109)
 
 `pstack` skills + a 5-tool MCP server routing subagents to isolated git worktrees on GCP Vertex AI (`gemini-4-neon` / `gemini-4-hydrogen`, native `google-antigravity` harness, 1P GCP credits only).
 
@@ -30,9 +30,9 @@ Use the `vfork` MCP server for all subagent work instead of built-in subagents, 
 | :--- | :--- |
 | `run_worker` | Run 1 isolated worker (`readonly` or `worktree`, dynamic `effort`), return `<800`-token report |
 | `run_batch` | Fan out up to 12+ isolated workers in parallel (`max_concurrency=12`, per-worker `model` & `effort`) |
-| `job_status` | Poll async `job_id` from local SQLite (0 LLM tokens) |
+| `job_status` | Poll async `job_id` from local SQLite (0 LLM tokens), or `cancel=true` to abort |
 | `job_collect` | Fetch terminal report for an async `job_id` (`wait=true` supported) |
-| `apply_worktree` | `patch` (inspect diff), `cherry_pick` (land onto `HEAD`), or `cleanup` |
+| `apply_worktree` | `patch` (inspect diff), `cherry_pick` (transactional merge gate with optional `verify_cmd`/`readonly_paths` rollback), or `cleanup` |
 
 ## Daily commands
 

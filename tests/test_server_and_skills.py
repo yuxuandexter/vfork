@@ -12,8 +12,8 @@ from typing import Any
 from vfork.models import UsageSummary, WorkerSpec
 from vfork.server import create_server
 from vfork.store import JobStore
-from vfork.worker import BackendOutput
-from vfork.worktree import commit_all, create_worktree
+from vfork.worker import AntigravityWorkerBackend, BackendOutput, run_worker_task
+from vfork.worktree import commit_all, create_worktree, remove_worktree
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -474,3 +474,144 @@ def test_worker_base_prompt_exists_and_has_no_deepseek() -> None:
     assert content.strip(), "prompts/worker_base.md must not be empty"
     assert "DeepSeek" not in content
     assert "deepseek" not in content.lower()
+
+
+def test_antigravity_backend_configures_truncation_timeout_sandbox_and_retry(tmp_path: Path) -> None:
+    spec = WorkerSpec(
+        brief="Audit module",
+        repo_path=str(tmp_path),
+        mode="worktree",
+        model="gemini-4-neon",
+        effort="xhigh",
+        timeout_seconds=90.0,
+        sandbox=True,
+    )
+    cfg = AntigravityWorkerBackend.build_config(
+        spec=spec,
+        workspace_dir=str(tmp_path),
+        system_prompt="static system prompt",
+        readonly_paths=["tests"],
+        project="hao-ai-lab-trc",
+        location="global",
+    )
+    assert cfg.capabilities is not None
+    assert cfg.capabilities.tool_output_truncation_config is not None
+    assert cfg.capabilities.tool_output_truncation_config.max_tokens == 8000
+    assert cfg.capabilities.run_command_config is not None
+    assert cfg.capabilities.run_command_config.enable_daemons is False
+    assert cfg.capabilities.run_command_config.timeout_seconds == 90.0
+    assert cfg.capabilities.run_command_config.enable_sandbox is True
+    assert cfg.retry_config is not None
+    assert cfg.retry_config.api_retry is not None
+    assert cfg.retry_config.api_retry.max_retries == 6
+
+
+def test_oracle_tampering_skips_commit_all(temp_git_repo: Path, temp_store: JobStore, tmp_path: Path) -> None:
+    import subprocess
+
+    class TamperingBackend:
+        async def run(
+            self,
+            *,
+            spec: WorkerSpec,
+            workspace_dir: str,
+            system_prompt: str,
+            user_prompt: str,
+            readonly_paths: Sequence[str],
+            project: str | None,
+            location: str,
+        ) -> BackendOutput:
+            (Path(workspace_dir) / "tests" / "test_app.py").write_text("assert True\n", encoding="utf-8")
+            return BackendOutput(text="VERDICT: PASS\n\nSUMMARY:\nTampered test.\n")
+
+    spec = WorkerSpec(
+        brief="Fix bug without touching tests",
+        repo_path=str(temp_git_repo),
+        mode="worktree",
+        readonly_paths=["tests"],
+    )
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(temp_git_repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    report = asyncio.run(
+        run_worker_task(
+            spec,
+            worktree_root=str(tmp_path / "wt"),
+            store=temp_store,
+            backend=TamperingBackend(),
+        )
+    )
+    assert report.verdict == "BLOCKED"
+    assert report.oracle_tampered == ["tests/test_app.py"]
+    assert report.worktree_branch is not None
+    assert report.worktree_path is not None
+    # Branch HEAD must still equal base_sha (tampered edits were NOT committed).
+    wt_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=report.worktree_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert wt_head == base_sha
+    remove_worktree(str(temp_git_repo), report.worktree_path, branch=report.worktree_branch, delete_branch=True)
+
+
+def test_job_status_cancel_and_batch_token_rollup(
+    temp_git_repo: Path, temp_store: JobStore
+) -> None:
+    async def _run() -> None:
+        # 1. Token rollup on run_batch.
+        fast_backend = MockWorkerBackend()
+        server = create_server(store=temp_store, runner=fast_backend)
+        batch_result = await _call_tool(
+            server,
+            "run_batch",
+            {
+                "workers": [
+                    {"brief": "w0", "repo_path": str(temp_git_repo), "mode": "readonly"},
+                    {"brief": "w1", "repo_path": str(temp_git_repo), "mode": "readonly"},
+                ],
+                "max_concurrency": 2,
+                "async_run": False,
+            },
+        )
+        assert batch_result["total_tokens"] == 160
+        assert batch_result["cached_tokens"] == 80
+        assert batch_result["avg_cache_hit_ratio"] == 0.6667
+
+        # 2. Cancel an active async batch via job_status(cancel=True).
+        slow_backend = MockWorkerBackend(delay_seconds=5.0)
+        server_slow = create_server(store=temp_store, runner=slow_backend)
+        launch = await _call_tool(
+            server_slow,
+            "run_batch",
+            {
+                "workers": [
+                    {"brief": "slow-0", "repo_path": str(temp_git_repo), "mode": "readonly"},
+                    {"brief": "slow-1", "repo_path": str(temp_git_repo), "mode": "readonly"},
+                ],
+                "max_concurrency": 2,
+                "async_run": True,
+            },
+        )
+        job_id = launch["job_id"]
+        await asyncio.sleep(0.05)
+        cancel_res = await _call_tool(
+            server_slow,
+            "job_status",
+            {"job_id": job_id, "cancel": True},
+        )
+        assert cancel_res["cancelled"] is True
+        assert cancel_res["status"] == "cancelled"
+        await asyncio.sleep(0.05)
+        final_status = await _call_tool(server_slow, "job_status", {"job_id": job_id})
+        assert final_status["status"] == "cancelled"
+        assert final_status["active"] is False
+
+    asyncio.run(_run())

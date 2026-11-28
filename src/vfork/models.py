@@ -24,6 +24,7 @@ class WorkerSpec(BaseModel):
     max_tool_calls: int = 80
     max_total_tokens: int = 400_000
     timeout_seconds: float = 600.0
+    sandbox: bool = False
     label: str = ""
 
 
@@ -61,6 +62,9 @@ class BatchResult(BaseModel):
     passed: int
     issues: int
     blocked: int
+    total_tokens: int = 0
+    cached_tokens: int = 0
+    avg_cache_hit_ratio: float = 0.0
     reports: list[WorkerReport]
 
 

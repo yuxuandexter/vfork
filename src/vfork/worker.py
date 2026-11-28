@@ -26,7 +26,15 @@ from google.antigravity import (
     VertexEndpoint,
 )
 from google.antigravity.hooks import policy, pre_tool_call_decide
-from google.antigravity.types import BudgetConfig, HookResult, ToolCall
+from google.antigravity.types import (
+    BudgetConfig,
+    HookResult,
+    ModelAPIRetryConfig,
+    RetryConfig,
+    RunCommandConfig,
+    ToolCall,
+    ToolOutputTruncationConfig,
+)
 from pydantic import BaseModel, Field
 
 from vfork.models import EffortLevel, UsageSummary, Verdict, WorkerReport, WorkerSpec
@@ -165,17 +173,16 @@ def build_readonly_guard_hook(workspace_dir: str, readonly_paths: Sequence[str])
 class AntigravityWorkerBackend:
     """Default worker backend powered by google.antigravity LocalAgentConfig + VertexEndpoint."""
 
-    async def run(
-        self,
+    @staticmethod
+    def build_config(
         *,
         spec: WorkerSpec,
         workspace_dir: str,
         system_prompt: str,
-        user_prompt: str,
         readonly_paths: Sequence[str],
         project: str | None,
         location: str,
-    ) -> BackendOutput:
+    ) -> LocalAgentConfig:
         resolved_project = (
             project
             or os.environ.get("GOOGLE_CLOUD_PROJECT")
@@ -201,11 +208,25 @@ class AntigravityWorkerBackend:
         capabilities = CapabilitiesConfig(
             enable_subagents=False,
             disabled_tools=disabled_tools,
+            tool_output_truncation_config=ToolOutputTruncationConfig(max_tokens=8000),
+            run_command_config=RunCommandConfig(
+                enable_daemons=False,
+                timeout_seconds=min(120.0, max(1.0, float(spec.timeout_seconds))),
+                enable_sandbox=spec.sandbox,
+            ),
         )
         budget = BudgetConfig(
             max_model_calls=spec.max_model_calls,
             max_tool_calls=spec.max_tool_calls,
             max_total_tokens=spec.max_total_tokens,
+        )
+        retry_config = RetryConfig(
+            api_retry=ModelAPIRetryConfig(
+                max_retries=6,
+                initial_sleep_duration_ms=1000,
+                exponential_multiplier=2.0,
+                jitter_range=0.25,
+            )
         )
         hooks = (
             [build_readonly_guard_hook(workspace_dir, readonly_paths)]
@@ -221,7 +242,7 @@ class AntigravityWorkerBackend:
             env["GOOGLE_CLOUD_PROJECT"] = resolved_project
             env["GOOGLE_CLOUD_LOCATION"] = resolved_location
 
-        config = LocalAgentConfig(
+        return LocalAgentConfig(
             system_instructions=system_prompt,
             workspaces=[workspace_dir],
             model=model_target,
@@ -232,7 +253,28 @@ class AntigravityWorkerBackend:
             policies=[policy.allow_all(), *policy.workspace_only([workspace_dir])],
             hooks=hooks,
             budget_config=budget,
+            retry_config=retry_config,
             env=env,
+        )
+
+    async def run(
+        self,
+        *,
+        spec: WorkerSpec,
+        workspace_dir: str,
+        system_prompt: str,
+        user_prompt: str,
+        readonly_paths: Sequence[str],
+        project: str | None,
+        location: str,
+    ) -> BackendOutput:
+        config = self.build_config(
+            spec=spec,
+            workspace_dir=workspace_dir,
+            system_prompt=system_prompt,
+            readonly_paths=readonly_paths,
+            project=project,
+            location=location,
         )
 
         async with Agent(config) as agent:
@@ -430,8 +472,10 @@ async def run_worker_task(
             tamper_msg = f"Oracle Isolation violated; tampered readonly_paths: {', '.join(oracle_tampered)}"
             error = f"{error}; {tamper_msg}" if error else tamper_msg
             summary = f"{tamper_msg}. {summary}".strip()
-        # Commit worker edits before verify_cmd so verification artifacts (.pyc, caches) never pollute commits.
-        commit_all(wt_path, f"vfork: {spec.label or jid}")
+        else:
+            # Commit worker edits before verify_cmd so verification artifacts (.pyc, caches) never pollute commits.
+            # Never commit when Oracle Isolation was violated, so tampered diffs cannot be cherry-picked.
+            commit_all(wt_path, f"vfork: {spec.label or jid}")
         diff_stat = get_diff_stat(wt_path, base_commit)
 
     if spec.verify_cmd and not oracle_tampered and error is None:
