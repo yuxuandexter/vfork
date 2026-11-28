@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import os
+import subprocess
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -67,7 +68,18 @@ def detect_session_id(max_depth: int = 6) -> str:
             stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
             pid = int(stat.rsplit(")", 1)[1].split()[1])
         except (OSError, ValueError, IndexError):
-            break
+            try:
+                proc = subprocess.run(
+                    ["ps", "-o", "ppid=", "-p", str(pid)],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                if proc.returncode != 0 or not proc.stdout.strip():
+                    break
+                pid = int(proc.stdout.strip())
+            except (OSError, ValueError, subprocess.SubprocessError):
+                break
     return ""
 
 
@@ -90,7 +102,11 @@ def create_server(
 
     async def _claim_slot(job_id: str) -> None:
         waiting = False
-        while not job_store.try_start(job_id, owner_session, max_running):
+        while True:
+            if job_store.is_cancel_requested(job_id):
+                raise asyncio.CancelledError("Cancelled while queued")
+            if job_store.try_start(job_id, owner_session, max_running):
+                break
             if not waiting:
                 job_store.update_job(job_id, last_event=f"Waiting for a free slot ({max_running} running in this session)")
                 waiting = True
@@ -134,10 +150,11 @@ def create_server(
             return "attention", f"Blocked · touched readonly {', '.join(report.oracle_tampered)}"
         if report.stuck:
             return "attention", "Stuck: no new progress in two checkpoints · re-scope (new brief) or split before continuing"
-        if report.resumable and not (report.stop_reason.startswith("MAX_") or report.stop_reason == "TIMEOUT"):
+        stop_upper = (report.stop_reason or "").upper()
+        if report.resumable and not (stop_upper.startswith("MAX_") or stop_upper == "TIMEOUT"):
             return "attention", f"Wrapped up early near its limit · resumable: continue_from={report.job_id}"
         if report.resumable:
-            what = "Timed out" if report.stop_reason == "TIMEOUT" else f"Budget hit ({report.stop_reason})"
+            what = "Timed out" if stop_upper == "TIMEOUT" else f"Budget hit ({report.stop_reason})"
             how = "report salvaged" if report.salvaged else "no report"
             return "attention", f"{what} · {how} · resumable: continue_from={report.job_id}"
         if report.readonly_changes:
@@ -598,7 +615,7 @@ def apply_process_limits() -> None:
     """$VFORK_CPUS pins this server, its workers and every shell command they run (all inherit it) to those CPUs;
     $VFORK_NICE lowers their scheduling priority. Use them to keep workers off cores a measurement is using."""
     cpus = os.environ.get("VFORK_CPUS", "").strip()
-    if cpus:
+    if cpus and hasattr(os, "sched_setaffinity"):
         os.sched_setaffinity(0, parse_cpu_list(cpus))
     nice = os.environ.get("VFORK_NICE", "").strip()
     if nice:

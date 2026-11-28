@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import time
 import webbrowser
 from pathlib import Path
@@ -39,6 +40,8 @@ def _classify_column(rec: JobRecord) -> str:
         if rec.cancel_requested:
             return "attention"
         return "running"
+    if rec.resolved_at is not None:
+        return "landed"
     if rec.status in {"failed", "cancelled"}:
         return "attention"
     if rec.phase in {"running", "ready", "landed", "attention"}:
@@ -60,6 +63,8 @@ def _card_payload(rec: JobRecord, now: float) -> dict[str, Any]:
     repo_name = Path(rec.repo_path).name if rec.repo_path else "repo"
     title = rec.label or rec.summary or rec.job_id
     status_line = rec.last_event or rec.summary or rec.status
+    if rec.resolved_at is not None and rec.resolution:
+        status_line = f"Resolved · {rec.resolution}"
     if stalled and not rec.cancel_requested:
         status_line = f"Stalled {int(now - rec.updated_at)}s · {status_line}"
     alert_kind = "error" if ("readonly" in status_line.lower() or "blocked" in status_line.lower()) else "warning"
@@ -137,8 +142,13 @@ def _live_pid(session_id: str) -> int | None:
             pid = int(data.get("pid") or entry.stem)
         except ValueError:
             continue
-        if Path(f"/proc/{pid}").exists():
+        try:
+            os.kill(pid, 0)
             return pid
+        except PermissionError:
+            return pid
+        except OSError:
+            continue
     return None
 
 
@@ -378,7 +388,7 @@ def create_board_app(store: JobStore | None = None) -> Starlette:
             return JSONResponse({"error": f"Job not found: {job_id}"}, status_code=404)
         for jid in ids:
             rec = job_store.get_job(jid)
-            if rec and rec.status == "running":
+            if rec and rec.status in {"queued", "running"}:
                 job_store.append_event(jid, "Stop requested from board", kind="warning", phase="attention")
         return JSONResponse({"cancelled_ids": ids})
 
@@ -399,10 +409,13 @@ def create_board_app(store: JobStore | None = None) -> Starlette:
         repo = request.query_params.get("repo")
         session = request.query_params.get("session") or "ALL"
         if session != "ALL":
-            # Stop only this session's running jobs (optionally narrowed to one repo).
             sessions_cfg = load_sessions(job_store)
             ids = []
-            for j in job_store.list_jobs(limit=500, status="running"):
+            active_jobs = [
+                *job_store.list_jobs(limit=500, status="running"),
+                *job_store.list_jobs(limit=500, status="queued"),
+            ]
+            for j in active_jobs:
                 if assign_session(j, sessions_cfg) != session:
                     continue
                 if repo and repo != "ALL" and Path(j.repo_path).name != repo:
@@ -414,7 +427,11 @@ def create_board_app(store: JobStore | None = None) -> Starlette:
             return JSONResponse({"cancelled_ids": ids})
         repo_path: str | None = None
         if repo and repo != "ALL":
-            for j in job_store.list_jobs(limit=100, status="running"):
+            active_jobs = [
+                *job_store.list_jobs(limit=100, status="running"),
+                *job_store.list_jobs(limit=100, status="queued"),
+            ]
+            for j in active_jobs:
                 if Path(j.repo_path).name == repo:
                     repo_path = j.repo_path
                     break
