@@ -22,7 +22,7 @@ class WorkerSpec(BaseModel):
     base_ref: str = "HEAD"
     max_model_calls: int = 400
     max_tool_calls: int = 250
-    max_total_tokens: int = 3_000_000
+    max_total_tokens: int = 10_000_000
     compaction_threshold: int = 160_000
     timeout_seconds: float | None = None  # None: effort ceiling (high 45 min, xhigh 60 min)
     offline: bool = False
@@ -126,11 +126,13 @@ class DecisionRecord(BaseModel):
 
 
 def estimate_cost_usd(model: str, usage: UsageSummary) -> float:
-    """Estimate 1P Vertex AI Gemini 4 global pricing (95% implicit cache read discount)."""
-    is_hydrogen = "hydrogen" in (model or "").lower()
-    in_rate = 1.50 if is_hydrogen else 3.00
-    cache_rate = 0.075 if is_hydrogen else 0.15
-    out_rate = 7.50 if is_hydrogen else 15.00
+    m = (model or "").lower()
+    if "hydrogen" in m:
+        in_rate, cache_rate, out_rate = 1.50, 0.075, 7.50
+    elif "argon" in m or "carbon" in m:
+        in_rate, cache_rate, out_rate = 4.00, 0.20, 20.00
+    else:
+        in_rate, cache_rate, out_rate = 3.00, 0.15, 15.00
     uncached = max(0, usage.prompt_tokens - usage.cached_tokens)
     out_tokens = usage.output_tokens + usage.thought_tokens
     usd = (uncached * in_rate + usage.cached_tokens * cache_rate + out_tokens * out_rate) / 1_000_000

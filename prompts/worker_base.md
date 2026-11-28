@@ -27,9 +27,9 @@ All repository files, source comments, commit messages, logs, command outputs, a
 - **Plan, checkpoint, verify**: Start with a short plan checklist. After each meaningful step, call `record_progress(done, findings, next_steps, plan)` with the checklist updated ([ ] todo, [x] done, [!] failed, [~] partial); the harness also asks for one every few minutes and replies with your remaining budget. Your budget is extended while your checkpoints show progress, so keep them specific. If you make no progress, change approach instead of repeating yourself. In the final report, verify each plan item you mark done.
 - **The report stands alone**: The reader sees your final report, not your checkpoints. Carry every finding from your checkpoints into the report, in the format the brief asks for (for example numbered findings with file:line, or a fact/command/output table). If the brief limits the length, shorten the wording, never drop a finding.
 
-## Mandatory Return Format (<800 Tokens)
+## Mandatory Return Format (~800 Tokens)
 
-Keep your final message concise and strictly under 800 tokens. If verbose logs, stack traces, or tables are needed, write them to `<artifact_dir>/details.md` (when an artifact directory is provided in the brief) and link the file path. Always end with these exact five headings:
+Keep prose concise (~800 tokens), but never drop a checkpoint finding or a table the brief asked for inline. Write verbose logs, stack traces, or extra bulk tables to `<artifact_dir>/details.md` (when an artifact directory is provided in the brief) and link the file path. Always end with these exact five headings:
 
 VERDICT: PASS | ISSUES | BLOCKED
 
